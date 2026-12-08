@@ -145,6 +145,23 @@ class TestDraftThemes:
         ids = [r["obs_ids"] for r in w.ledger.records()]
         assert len(set(ids[0]) | set(ids[1])) == 8
 
+    def test_per_day_two_drafts_both_themes_of_a_weekday_on_different_observations(self, tmp_path):
+        w = World(tmp_path, n=8)
+        mon_a = Theme("mushroom-monday", "Mushroom Monday", 0, ("MushroomMonday",), "🍄", {"order": ["Agaricales"]}, {})
+        mon_b = Theme("moth-monday", "Moth Monday", 0, ("MothMonday",), "🌙", {"order": ["Agaricales"]}, {})
+        report = w.draft([mon_a, mon_b], MON, 1, per_day=2, pick_model=lambda: "vis:1")
+        assert set(report["drafted"]) == {"2026-10-26-mushroom-monday", "2026-10-26-moth-monday"} and report["short"] == {}
+        obs = {r["draft_id"]: set(r["obs_ids"]) for r in w.ledger.records() if r["event"] == "drafted"}
+        a, b = obs["2026-10-26-mushroom-monday"], obs["2026-10-26-moth-monday"]
+        assert len(a) == 4 and len(b) == 4 and not (a & b)                 # two full groups, no observation reused across the day
+
+    def test_per_day_one_drafts_only_the_lead_theme_of_the_weekday(self, tmp_path):
+        w = World(tmp_path, n=8)
+        mon_a = Theme("mushroom-monday", "Mushroom Monday", 0, ("MushroomMonday",), "🍄", {"order": ["Agaricales"]}, {})
+        mon_b = Theme("moth-monday", "Moth Monday", 0, ("MothMonday",), "🌙", {"order": ["Agaricales"]}, {})
+        report = w.draft([mon_a, mon_b], MON, 1, per_day=1, pick_model=lambda: "vis:1")
+        assert len(report["drafted"]) == 1 and report["drafted"][0] in ("2026-10-26-mushroom-monday", "2026-10-26-moth-monday")
+
     def test_posted_rejected_and_pending_observations_are_left_out(self, tmp_path):
         w = World(tmp_path)
         w.ledger.append("drafted", "2025-10-obs1", obs_id=1, month="2025-10")

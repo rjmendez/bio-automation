@@ -1296,8 +1296,9 @@ def draft_themes(index: dict, ledger: Ledger, taxonomy: dict[int, dict], themes:
                  pick_model: Callable[[], str] = vision_model, style_source: Callable[[], Callable[[str], dict]] | None = None,
                  prints: dict[int, str] | None = None, rules: Rules | None = None, audit: Audit | None = None,
                  local: dict[int, dict] | None = None, fetch_photo: Callable[[int], Path] | None = None,
-                 rejects: RejectBudget | None = None) -> dict:
-    """Prepare the themed post of each of the next `days_ahead` days (today included) that has an enabled theme and no themed draft yet:
+                 rejects: RejectBudget | None = None, per_day: int = 1) -> dict:
+    """Prepare up to `per_day` themed posts of each of the next `days_ahead` days (today included): the weekday's first `per_day` enabled themes
+    (themes_for, rotated by week) that have no themed draft yet, each a themed post of
     up to 4 observations of the theme, one photo each (rules: theme_species_first = different species first, species-level IDs before
     coarse ones; prints_first = observations with a print first), none already taken. Nothing happens, and no vision model is loaded,
     when the `themes` rule is off or there is nothing to draft. Every decision goes to the audit log. Draft-hook rejects are capped like
@@ -1322,45 +1323,45 @@ def draft_themes(index: dict, ledger: Ledger, taxonomy: dict[int, dict], themes:
               taken=len(taken), rules=rules.snapshot())
     model = style = None
     for k in range(days_ahead):
-        if rejects.exhausted:
-            report["reject_cap"] = rejects.limit
-            audit.log("draft_reject_cap", scope="theme", limit=rejects.limit, drafted=len(report["drafted"]))
-            break
         day = today + dt.timedelta(days=k)
-        theme = themes_mod.theme_for(day, themes)
-        if theme is None or (day.isoformat(), theme.key) in have:
-            continue
-        ids = list(themes_mod.pick_group(theme, candidates, day=day, taken=taken, species_first=rules.on("theme_species_first")))
-        if ids:
-            before = list(ids)
-            social_hooks.run("order", {"candidates": ids, "kind": f"theme:{theme.key}", "taxonomy": taxonomy, "ledger": ledger, "today": today,
-                                       "rules": rules}, rules=rules, audit=audit)
-            ids[:] = [o for o in ids if o in before]              # reordered or thinned by the hooks, never extended
-        if not ids:
-            report["short"][day.isoformat()] = f"{theme.name}: fewer than {theme.min_photos} observations left"
-            audit.log("theme_short", day=day.isoformat(), theme=theme.key, reason=report["short"][day.isoformat()])
-            continue
-        if model is None:
-            model = pick_model()
-            style = (style_source or default_style)()
-        try:
-            draft, skipped = make_group_draft(ids, rels_of, theme, day, gallery_dir=gallery_dir, drafts_dir=drafts_dir, model=model, fetch=fetch,
-                                              read_label=read_label, describe_fn=describe_fn, style=style, prints=prints,
-                                              skip_casual=rules.on("skip_casual"), fetch_photo=fetch_photo or default_photo_fetch(rules),
-                                              rules=rules, audit=audit, rejects=rejects)
-        except SkipObservation as e:
-            report["short"][day.isoformat()] = str(e)
-            audit.log("theme_short", day=day.isoformat(), theme=theme.key, reason=str(e))
-            continue
-        report["skipped"].update({str(o): r for o, r in skipped.items()})
-        for o, reason in skipped.items():
-            audit.log("draft_skipped", obs_id=o, theme=theme.key, reason=reason)
-        ledger.append_locked("drafted", draft["draft_id"], obs_id=draft["obs_id"], obs_ids=draft["obs_ids"], month=draft["month"], kind="theme",
-                             theme=theme.key, for_date=draft["for_date"], images=len(draft["images"]), image_hashes=draft["image_hashes"])
-        audit.log("theme_drafted", draft_id=draft["draft_id"], theme=theme.key, for_date=draft["for_date"], obs_ids=draft["obs_ids"],
-                  with_print=sum(1 for o in draft["obs_ids"] if o in prints))
-        taken |= set(draft["obs_ids"])
-        report["drafted"].append(draft["draft_id"])
+        for theme in themes_mod.themes_for(day, themes)[:per_day]:     # up to per_day themes a day, in the week's rotated order, each on different observations
+            if rejects.exhausted:
+                break
+            if (day.isoformat(), theme.key) in have:
+                continue
+            ids = list(themes_mod.pick_group(theme, candidates, day=day, taken=taken, species_first=rules.on("theme_species_first")))
+            if ids:
+                before = list(ids)
+                social_hooks.run("order", {"candidates": ids, "kind": f"theme:{theme.key}", "taxonomy": taxonomy, "ledger": ledger, "today": today,
+                                           "rules": rules}, rules=rules, audit=audit)
+                ids[:] = [o for o in ids if o in before]              # reordered or thinned by the hooks, never extended
+            if not ids:
+                report["short"][day.isoformat()] = f"{theme.name}: fewer than {theme.min_photos} observations left"
+                audit.log("theme_short", day=day.isoformat(), theme=theme.key, reason=report["short"][day.isoformat()])
+                continue
+            if model is None:
+                model = pick_model()
+                style = (style_source or default_style)()
+            try:
+                draft, skipped = make_group_draft(ids, rels_of, theme, day, gallery_dir=gallery_dir, drafts_dir=drafts_dir, model=model, fetch=fetch,
+                                                  read_label=read_label, describe_fn=describe_fn, style=style, prints=prints,
+                                                  skip_casual=rules.on("skip_casual"), fetch_photo=fetch_photo or default_photo_fetch(rules),
+                                                  rules=rules, audit=audit, rejects=rejects)
+            except SkipObservation as e:
+                report["short"][day.isoformat()] = str(e)
+                audit.log("theme_short", day=day.isoformat(), theme=theme.key, reason=str(e))
+                continue
+            report["skipped"].update({str(o): r for o, r in skipped.items()})
+            for o, reason in skipped.items():
+                audit.log("draft_skipped", obs_id=o, theme=theme.key, reason=reason)
+            ledger.append_locked("drafted", draft["draft_id"], obs_id=draft["obs_id"], obs_ids=draft["obs_ids"], month=draft["month"], kind="theme",
+                                 theme=theme.key, for_date=draft["for_date"], images=len(draft["images"]), image_hashes=draft["image_hashes"])
+            audit.log("theme_drafted", draft_id=draft["draft_id"], theme=theme.key, for_date=draft["for_date"], obs_ids=draft["obs_ids"],
+                      with_print=sum(1 for o in draft["obs_ids"] if o in prints))
+            taken |= set(draft["obs_ids"])
+            report["drafted"].append(draft["draft_id"])
+        if rejects.exhausted:
+            break
     if rejects.exhausted and "reject_cap" not in report:
         report["reject_cap"] = rejects.limit
         audit.log("draft_reject_cap", scope="theme", limit=rejects.limit, drafted=len(report["drafted"]))

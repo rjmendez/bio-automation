@@ -139,6 +139,8 @@ SOCIAL_AUTO_APPROVE = env("BIO_SOCIAL_AUTO_APPROVE", "1").strip().lower() not in
 SOCIAL_THEMES = env("BIO_SOCIAL_THEMES", "1").strip().lower() not in ("", "0", "false", "no")
 SOCIAL_THEMES_FILE = env_path("BIO_SOCIAL_THEMES_FILE", SOCIAL_DIR / "themes.toml")             # the owner's calendar; built-in defaults without it
 SOCIAL_THEME_DAYS_AHEAD = int(env("BIO_SOCIAL_THEME_DAYS_AHEAD", 7))                              # social-draft prepares the themed posts of the next N days
+SOCIAL_THEMED_PER_DAY = int(env("BIO_SOCIAL_THEMED_PER_DAY", 2))                                  # themed posts drafted per day (weekdays now carry two themes);
+# post_next posts them themed-first up to daily_cap, so singles fill only the slots themed posts leave. Owner 2026-12-08: themed-first, keep volume.
 OBS_TAXONOMY_FILE = env_path("BIO_OBS_TAXONOMY_FILE", CACHE_DIR / "state" / "obs_taxonomy.json")   # observation id -> taxon + lineage (iNat, cached)
 INAT_BEST_PHOTO_DIR = env_path("BIO_INAT_BEST_PHOTO_DIR", PHOTOS_CACHE / "inat_best")                 # the best size of an iNat photo, fetched when a draft needs it
 INAT_SNAPSHOT = env_path("BIO_INAT_SNAPSHOT", CACHE_DIR / "inat_observations.json")   # all of the owner's iNat observations (photo ids included)
