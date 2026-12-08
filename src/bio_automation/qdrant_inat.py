@@ -234,7 +234,11 @@ def taxon_lineages(cache: InatCache, lineage_cache, fetch_lineages: Callable[[li
     ancestor_ids = {r["taxon"]["id"]: r["taxon"]["ancestor_ids"] for r in cache.obs.values() if r["taxon"]}
     out: dict[int, list[dict]] = {}
     for t, lin in have.items():
-        ids = list(ancestor_ids.get(t) or [])
+        if lin and all(a.get("id") for a in lin):                     # the lineage carries each ancestor's own id (iNat /taxa gives it): pair id
+            out[t] = [{"id": a.get("id"), "rank": a.get("rank"), "name": a.get("name"), "common": a.get("common_name")}   # to rank/name exactly,
+                      for a in lin]                                    # no positional guessing -- this is what keeps fern lineages (extra ranks) aligned
+            continue
+        ids = list(ancestor_ids.get(t) or [])                         # older cached lineages predate the ids: fall back to the observation's list
         if ids and ids[-1] == t:
             ids = ids[:-1]
         if len(ids) == len(lin) + 1:
@@ -245,17 +249,33 @@ def taxon_lineages(cache: InatCache, lineage_cache, fetch_lineages: Callable[[li
     return out
 
 
-def lineage_check(lineages: dict[int, list[dict]]) -> dict:
-    """{"without_ids": lineages whose ids did not line up, "conflicts": taxon ids that carry two different names or ranks}: what an
-    alignment mistake looks like, so a sync reports it instead of writing wrong taxa quietly."""
+def conflicting_ancestor_ids(lineages: dict[int, list[dict]]) -> set[int]:
+    """Ancestor ids that appear with two different (rank, name) pairs across the lineages: an id the alignment could not pin down, so the
+    node it would build is untrustworthy."""
     seen: dict[int, tuple] = {}
     conflicts: set[int] = set()
     for lin in lineages.values():
         for a in lin:
-            if a["id"] is not None:
-                if seen.setdefault(a["id"], (a["rank"], a["name"])) != (a["rank"], a["name"]):
-                    conflicts.add(a["id"])
-    return {"without_ids": sum(1 for lin in lineages.values() if any(a["id"] is None for a in lin)), "conflicts": len(conflicts)}
+            if a["id"] is not None and seen.setdefault(a["id"], (a["rank"], a["name"])) != (a["rank"], a["name"]):
+                conflicts.add(a["id"])
+    return conflicts
+
+
+def lineage_check(lineages: dict[int, list[dict]]) -> dict:
+    """{"without_ids": lineages whose ids did not line up, "conflicts": taxon ids that carry two different names or ranks}: what an
+    alignment mistake looks like, so a sync reports it instead of writing wrong taxa quietly."""
+    return {"without_ids": sum(1 for lin in lineages.values() if any(a["id"] is None for a in lin)),
+            "conflicts": len(conflicting_ancestor_ids(lineages))}
+
+
+def drop_conflicting_ids(lineages: dict[int, list[dict]], conflicts: set[int]) -> None:
+    """In place: an ancestor whose id is in `conflicts` keeps its rank and name but loses its id (set to None), so build_taxa treats it as a
+    name-only ancestor instead of splitting or mislabelling a taxon node. Best-available-with-a-label, not fail-closed: one disagreeing id
+    must not stop every taxon being written."""
+    for lin in lineages.values():
+        for a in lin:
+            if a["id"] in conflicts:
+                a["id"] = None
 
 
 def lineage_fields(taxon: dict, ancestors: list[dict]) -> dict[str, str]:
@@ -461,6 +481,8 @@ def sync(*, cache_file: Path, state_file: Path, client: qdrant_obs.Qdrant | None
     if limit:
         cache.obs = dict(sorted(cache.obs.items())[:limit])
     lineages = taxon_lineages(cache, lineage_cache, fetch_lineages)
+    lineage_report = lineage_check(lineages)                                          # what was found, reported before any id is dropped
+    drop_conflicting_ids(lineages, conflicting_ancestor_ids(lineages))                # best-effort: a disagreeing id is nulled, not fatal to the sync
 
     files = {rel: int(obs) for rel, obs in index["files"].items()}
     rels, matrix, bad, fresh = darkroom.gallery_vectors(files, Path(gallery_dir), Path(work_dir) / "gallery_vecs.npz", embed_image)
@@ -487,12 +509,9 @@ def sync(*, cache_file: Path, state_file: Path, client: qdrant_obs.Qdrant | None
                     "with": {k: sum(1 for i in obs_items if k in i["payload"]) for k in
                              ("taxon_name", "kingdom", "annotations", "tags", "description", "place_names", "lat", "prints", "social_state")},
                     "private": sum(1 for r in cache.obs.values() if r["geoprivacy"] == "private" or r["taxon_geoprivacy"] == "private"),
-                    "lineages": lineage_check(lineages)})
+                    "lineages": lineage_report})
     if not write:
         return summary
-    if summary["lineages"]["conflicts"]:
-        raise QdrantInatError(f"{summary['lineages']['conflicts']} taxon id(s) carry two different names or ranks in the lineages: the ids and "
-                              "the names do not line up, so the taxa are not written")
     text_dim = len(embed_text(["dimension probe"])[0])
     names = {"observations": f"{prefix}observations", "taxa": f"{prefix}taxa"}
     state_file = Path(state_file)
