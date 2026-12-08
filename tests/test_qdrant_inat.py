@@ -197,6 +197,32 @@ class TestTaxa:
         got = qi.taxon_lineages(c, {}, lambda ids: {101: lineage(("kingdom", "Fungi"), ("phylum", "Basidiomycota"))})
         assert [(a["id"], a["name"]) for a in got[101]] == [(47170, "Fungi"), (47169, "Basidiomycota")]
 
+    def test_carried_ids_pair_each_ancestor_exactly_so_ferns_with_different_rank_sets_do_not_conflict(self, tmp_path):
+        c = self.cache(tmp_path, [                                               # same ancestor_ids as the positional twin below: the only
+            raw(1, taxon={"id": 301, "name": "FernA", "rank": "genus", "iconic_taxon_name": "Plantae", "ancestor_ids": [48460, 47126, 211194, 121943, 301]}),
+            raw(2, taxon={"id": 302, "name": "FernB", "rank": "genus", "iconic_taxon_name": "Plantae", "ancestor_ids": [48460, 47126, 211194, 121943, 47754, 302]})])   # difference is the carried ids
+        fetched = {                                                              # FernB carries a subclass rank that FernA does not
+            301: [{"id": 47126, "rank": "phylum", "name": "Tracheophyta", "common_name": None},
+                  {"id": 211194, "rank": "class", "name": "Polypodiopsida", "common_name": None},
+                  {"id": 47754, "rank": "order", "name": "Polypodiales", "common_name": None}],
+            302: [{"id": 47126, "rank": "phylum", "name": "Tracheophyta", "common_name": None},
+                  {"id": 211194, "rank": "class", "name": "Polypodiopsida", "common_name": None},
+                  {"id": 121943, "rank": "subclass", "name": "Polypodiidae", "common_name": None},
+                  {"id": 47754, "rank": "order", "name": "Polypodiales", "common_name": None}]}
+        got = qi.taxon_lineages(c, {}, lambda ids: {t: fetched[t] for t in ids})
+        assert [(a["id"], a["rank"], a["name"]) for a in got[301]] == [(47126, "phylum", "Tracheophyta"), (211194, "class", "Polypodiopsida"), (47754, "order", "Polypodiales")]
+        assert got[302][2] == {"id": 121943, "rank": "subclass", "name": "Polypodiidae", "common": None}   # the extra rank keeps its own id
+        assert qi.lineage_check(got) == {"without_ids": 0, "conflicts": 0}        # id 121943 appears once, with one rank/name: no conflict
+
+    def test_without_carried_ids_the_positional_fallback_mislabels_the_same_ferns(self, tmp_path):
+        c = self.cache(tmp_path, [
+            raw(1, taxon={"id": 301, "name": "FernA", "rank": "genus", "iconic_taxon_name": "Plantae", "ancestor_ids": [48460, 47126, 211194, 121943, 301]}),
+            raw(2, taxon={"id": 302, "name": "FernB", "rank": "genus", "iconic_taxon_name": "Plantae", "ancestor_ids": [48460, 47126, 211194, 121943, 47754, 302]})])
+        fetched = {301: lineage(("phylum", "Tracheophyta"), ("class", "Polypodiopsida"), ("order", "Polypodiales")),
+                   302: lineage(("phylum", "Tracheophyta"), ("class", "Polypodiopsida"), ("subclass", "Polypodiidae"), ("order", "Polypodiales"))}
+        got = qi.taxon_lineages(c, {}, lambda ids: {t: fetched[t] for t in ids})  # ids guessed positionally from ancestor_ids
+        assert qi.lineage_check(got)["conflicts"] == 1                            # 121943 is 'order Polypodiales' for FernA but 'subclass Polypodiidae' for FernB
+
     def test_lineage_check_counts_unaligned_lineages_and_ids_with_two_different_names(self):
         ok = {1: [{"id": 5, "rank": "kingdom", "name": "Fungi", "common": None}], 2: [{"id": 5, "rank": "kingdom", "name": "Fungi", "common": None}]}
         assert qi.lineage_check(ok) == {"without_ids": 0, "conflicts": 0}
@@ -456,13 +482,17 @@ class TestSync:
         with pytest.raises(QdrantInatError, match=r"^bio_inat_observations holds 4 points after the sync, expected 3$"):
             w.run()
 
-    def test_lineages_whose_ids_disagree_with_their_names_stop_the_write_before_anything_is_sent(self, tmp_path):
+    def test_a_lineage_whose_ids_disagree_is_written_best_effort_with_the_bad_id_dropped_not_the_whole_sync(self, tmp_path):
         w = World(tmp_path)
-        w.lineages[102] = lineage(("kingdom", "Plantae"), ("phylum", "Basidiomycota"), ("class", "Agaricomycetes"))      # id 48460 named Fungi elsewhere
-        with pytest.raises(QdrantInatError, match=r"^1 taxon id\(s\) carry two different names or ranks in the lineages: the ids and the names do not line up"):
-            w.run()
-        assert w.fake.log == []
-        assert w.run(client=None, write=False)["lineages"] == {"without_ids": 0, "conflicts": 1}
+        w.lineages[102] = lineage(("kingdom", "Plantae"), ("phylum", "Basidiomycota"), ("class", "Agaricomycetes"))      # id 48460 is Fungi elsewhere
+        s = w.run()                                                                     # no raise: one disagreeing id must not stop every taxon
+        assert (s["written"], s["observations"], s["taxa"]) == (True, 3, 5)             # the clashing kingdom node is dropped, 6 -> 5; the rest write
+        assert sorted(t["payload"]["name"] for t in w.points("bio_inat_taxa").values()) == \
+            ["Agaricomycetes", "Amanita sp1", "Amanita sp2", "Amanita sp3", "Basidiomycota"]      # no "Fungi" node built from the clashing id 48460
+        assert s["lineages"] == {"without_ids": 0, "conflicts": 1}                      # reported (before the id is dropped), not silently swallowed
+        assert w.fake.log != []                                                         # the write happened
+        obs2 = w.points("bio_inat_observations")[qi.point_id("obs", 2)]["payload"]
+        assert obs2["kingdom"] == "Plantae"                                             # the observation keeps its own lineage's name: best available
 
     def test_a_dry_run_builds_everything_and_sends_nothing(self, tmp_path):
         w = World(tmp_path)
