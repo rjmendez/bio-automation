@@ -34,6 +34,23 @@ def posted(ledger, draft_id, obs_ids):
     ledger.append("posted", draft_id, now=NOW)
 
 
+def entry_full(kingdom=None, klass=None, genus=None, species=None, observed_on=None):
+    """A taxonomy entry with as many lineage ranks as are given (kingdom/class/genus) and a taxon at its finest named rank."""
+    lineage = [{"rank": r, "name": n} for r, n in (("kingdom", kingdom), ("class", klass), ("genus", genus)) if n]
+    rank = "species" if species else "genus" if genus else "class" if klass else "kingdom"
+    return {"taxon": {"name": species or genus or klass or kingdom, "rank": rank, "lineage": lineage}, "observed_on": observed_on}
+
+
+def snap(draft_id, likes=0, reposts=0, replies=0, quotes=0):
+    """Append one engagement snapshot line for a posted draft to settings.SOCIAL_ENGAGEMENT_LOG (the real format social_engagement writes)."""
+    path = Path(settings.SOCIAL_ENGAGEMENT_LOG)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rec = {"uri": f"at://{draft_id}", "at": NOW.isoformat(timespec="seconds"), "draft_id": draft_id,
+           "likeCount": likes, "repostCount": reposts, "replyCount": replies, "quoteCount": quotes}
+    with open(path, "a", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(rec, sort_keys=True) + "\n")
+
+
 def order(tmp_path, candidates, *, rules=None, ledger=None, kind="single", taxonomy=None, today=TODAY):
     social_taste.register_hooks()
     ctx = {"candidates": candidates, "kind": kind, "taxonomy": taxonomy, "ledger": ledger or Ledger(tmp_path / "l.jsonl"), "today": today,
@@ -161,13 +178,126 @@ class TestSeasonalBoost:
         ledger = Ledger(tmp_path / "l.jsonl")
         posted(ledger, "d9", [9])
         assert order(tmp_path, [2, 1], ledger=ledger, rules=rules_with(seasonal_boost=True)) == [2, 1]
-        assert [h.name for h in social_hooks.hooks("order")] == ["seasonal_boost", "variety"]
+        assert [h.name for h in social_hooks.hooks("order")] == ["seasonal_boost", "expected_likes", "variety"]
 
     def test_positive_twin_seasonal_still_leads_among_genera_variety_does_not_demote(self, tmp_path):
         write_taxonomy({1: entry("Russula", "2020-10-23"), 2: entry("Boletus", "2020-04-01"), 9: entry("Amanita", "2020-04-01")})
         ledger = Ledger(tmp_path / "l.jsonl")
         posted(ledger, "d9", [9])
         assert order(tmp_path, [2, 1], ledger=ledger, rules=rules_with(seasonal_boost=True)) == [1, 2]
+
+
+class TestExpectedLikes:
+    """The order of the queue leans toward the kinds of organism that have earned the most engagement, shrunk toward the overall average,
+    and still yields to variety so coverage is kept. variety is switched off in the isolation tests so only this hook runs."""
+
+    def history(self, tmp_path, snaps):
+        """A ledger of posted drafts and their engagement snapshots: snaps = {draft_id: (lead_obs_id, score)}."""
+        ledger = Ledger(tmp_path / "l.jsonl")
+        for did, (obs, sc) in snaps.items():
+            posted(ledger, did, [obs])
+            snap(did, likes=sc)
+        return ledger
+
+    def test_a_candidate_of_a_more_engaging_clade_is_drafted_first(self, tmp_path):
+        write_taxonomy({100: entry_full("Fungi", "Agaricomycetes", "Amanita"), 101: entry_full("Fungi", "Agaricomycetes", "Boletus"),
+                        200: entry_full("Plantae", "Magnoliopsida", "Taraxacum"),
+                        1: entry_full("Fungi", "Agaricomycetes", "Russula"), 2: entry_full("Plantae", "Magnoliopsida", "Bellis")})
+        ledger = self.history(tmp_path, {"d100": (100, 10), "d101": (101, 10), "d200": (200, 0)})
+        assert order(tmp_path, [2, 1], ledger=ledger, rules=rules_with(variety=False)) == [1, 2]
+
+    def test_positive_twin_when_the_plant_clade_engages_more_it_leads_instead(self, tmp_path):
+        write_taxonomy({100: entry_full("Fungi", "Agaricomycetes", "Amanita"), 101: entry_full("Fungi", "Agaricomycetes", "Boletus"),
+                        200: entry_full("Plantae", "Magnoliopsida", "Taraxacum"),
+                        1: entry_full("Fungi", "Agaricomycetes", "Russula"), 2: entry_full("Plantae", "Magnoliopsida", "Bellis")})
+        ledger = self.history(tmp_path, {"d100": (100, 0), "d101": (101, 0), "d200": (200, 10)})
+        assert order(tmp_path, [1, 2], ledger=ledger, rules=rules_with(variety=False)) == [2, 1]
+
+    def test_without_any_engagement_history_the_order_is_unchanged(self, tmp_path):
+        write_taxonomy({1: entry_full("Fungi", "Agaricomycetes", "Amanita"), 2: entry_full("Plantae", "Magnoliopsida", "Taraxacum")})
+        assert not Path(settings.SOCIAL_ENGAGEMENT_LOG).exists()
+        assert order(tmp_path, [2, 1], rules=rules_with(variety=False)) == [2, 1]
+
+    def test_switched_off_the_order_is_unchanged_even_with_history(self, tmp_path):
+        write_taxonomy({100: entry_full("Fungi", "Agaricomycetes", "Amanita"), 200: entry_full("Plantae", "Magnoliopsida", "Taraxacum"),
+                        1: entry_full("Fungi", "Agaricomycetes", "Russula"), 2: entry_full("Plantae", "Magnoliopsida", "Bellis")})
+        ledger = self.history(tmp_path, {"d100": (100, 10), "d200": (200, 0)})
+        assert order(tmp_path, [2, 1], ledger=ledger, rules=rules_with(variety=False, expected_likes=False)) == [2, 1]
+
+    def test_an_empty_or_broken_taxonomy_changes_nothing_even_with_history(self, tmp_path):
+        ledger = self.history(tmp_path, {"d100": (100, 10), "d200": (200, 0)})
+        write_taxonomy({})
+        assert order(tmp_path, [2, 1], ledger=ledger, rules=rules_with(variety=False)) == [2, 1]
+        Path(settings.OBS_TAXONOMY_FILE).write_text("{not json", encoding="utf-8")
+        assert order(tmp_path, [2, 1], ledger=ledger, rules=rules_with(variety=False)) == [2, 1]
+
+    def test_variety_still_demotes_a_just_posted_genus_even_when_its_kind_engages_most(self, tmp_path):
+        write_taxonomy({100: entry_full("Fungi", "Agaricomycetes", "Amanita"), 200: entry_full("Plantae", "Magnoliopsida", "Taraxacum"),
+                        1: entry_full("Fungi", "Agaricomycetes", "Amanita"), 2: entry_full("Plantae", "Magnoliopsida", "Bellis")})
+        ledger = self.history(tmp_path, {"d100": (100, 10), "d200": (200, 0)})
+        assert order(tmp_path, [1, 2], ledger=ledger) == [2, 1]          # expected_likes puts Amanita first, variety (default on) demotes it
+        assert [h.name for h in social_hooks.hooks("order")] == ["seasonal_boost", "expected_likes", "variety"]
+
+    def test_positive_twin_a_fresh_high_engaging_genus_keeps_the_lead(self, tmp_path):
+        write_taxonomy({100: entry_full("Fungi", "Agaricomycetes", "Amanita"), 200: entry_full("Plantae", "Magnoliopsida", "Taraxacum"),
+                        1: entry_full("Fungi", "Agaricomycetes", "Russula"), 2: entry_full("Plantae", "Magnoliopsida", "Bellis")})
+        ledger = self.history(tmp_path, {"d100": (100, 10), "d200": (200, 0)})
+        assert order(tmp_path, [2, 1], ledger=ledger) == [1, 2]          # Russula is fungi (high) and not just posted, so variety leaves it in front
+
+    def test_a_fresh_class_leads_a_recently_posted_class_even_when_the_recent_class_engages_more(self, tmp_path):
+        # only fungi have been posted and they engage well; a plant candidate of a class NOT posted recently still leads, so a single clade
+        # cannot take the whole window however well it engages (the reviewer's weekly-collapse counterexample, now guarded)
+        write_taxonomy({100: entry_full("Fungi", "Agaricomycetes", "Amanita"), 101: entry_full("Fungi", "Agaricomycetes", "Boletus"),
+                        1: entry_full("Fungi", "Agaricomycetes", "Russula"), 2: entry_full("Plantae", "Magnoliopsida", "Bellis")})
+        ledger = self.history(tmp_path, {"d100": (100, 10), "d101": (101, 10)})
+        assert order(tmp_path, [1, 2], ledger=ledger, rules=rules_with(variety=False)) == [2, 1]
+
+    def test_positive_twin_when_both_classes_were_posted_recently_engagement_decides(self, tmp_path):
+        write_taxonomy({100: entry_full("Fungi", "Agaricomycetes", "Amanita"), 200: entry_full("Plantae", "Magnoliopsida", "Taraxacum"),
+                        1: entry_full("Fungi", "Agaricomycetes", "Russula"), 2: entry_full("Plantae", "Magnoliopsida", "Bellis")})
+        ledger = self.history(tmp_path, {"d100": (100, 10), "d200": (200, 0)})      # both classes are among the recent posts, so neither waits
+        assert order(tmp_path, [2, 1], ledger=ledger, rules=rules_with(variety=False)) == [1, 2]
+
+    def test_rank_falls_back_to_the_first_word_of_a_species_name_at_genus(self):
+        sp = {"taxon": {"rank": "species", "name": "Amanita muscaria", "lineage": []}}
+        assert social_taste._rank(sp, "genus") == "Amanita"
+        assert social_taste._rank({"taxon": {"rank": "genus", "name": "Boletus", "lineage": []}}, "genus") == "Boletus"
+
+    def test_rank_does_not_invent_a_genus_for_a_coarse_taxon(self):
+        fam = {"taxon": {"rank": "family", "name": "Amanitaceae", "lineage": []}}
+        assert social_taste._rank(fam, "genus") is None
+        assert social_taste._rank({"taxon": {"rank": "species", "name": "Amanita muscaria", "lineage": []}}, "class") is None
+
+    def test_the_shrinkage_weight_pulls_a_thin_estimate_toward_the_overall_average(self, tmp_path):
+        ledger = Ledger(tmp_path / "l.jsonl")
+        posted(ledger, "da", [10])
+        posted(ledger, "db", [20])
+        snap("da", likes=12)
+        snap("db", likes=0)                                              # prior = mean(12, 0) = 6.0
+        tax = {10: entry_full(genus="Aaa"), 20: entry_full(genus="Bbb")}
+        aaa = entry_full(genus="Aaa")                                    # one post of genus Aaa scored 12
+        t1 = social_taste._expected_table(ledger, tax, 1)
+        t9 = social_taste._expected_table(ledger, tax, 9)
+        assert t1["prior"] == 6.0 and t9["prior"] == 6.0
+        assert social_taste._expected_score(t1, aaa) == pytest.approx((12 + 1 * 6.0) / (1 + 1))     # 9.0
+        assert social_taste._expected_score(t9, aaa) == pytest.approx((12 + 9 * 6.0) / (1 + 9))     # 6.6
+
+    def test_reposts_replies_and_quotes_count_toward_engagement_not_only_likes(self, tmp_path):
+        ledger = Ledger(tmp_path / "l.jsonl")
+        posted(ledger, "da", [10])
+        snap("da", likes=1, reposts=2, replies=3, quotes=4)
+        t = social_taste._expected_table(ledger, {10: entry_full(genus="Aaa")}, 4)
+        assert t["prior"] == 10.0                                        # 1 + 2 + 3 + 4, not just the 1 like
+
+    def test_no_engagement_snapshot_yields_no_table(self, tmp_path):
+        assert social_taste._expected_table(Ledger(tmp_path / "l.jsonl"), {1: entry_full(genus="Aaa")}, 4) is None
+
+    def test_nothing_is_removed(self, tmp_path):
+        write_taxonomy({100: entry_full("Fungi", "Agaricomycetes", "Amanita"),
+                        1: entry_full("Fungi", "Agaricomycetes", "Russula"), 2: entry_full("Plantae", "Magnoliopsida", "Bellis")})
+        ledger = self.history(tmp_path, {"d100": (100, 10)})
+        got = order(tmp_path, [1, 2], ledger=ledger, rules=rules_with(variety=False))
+        assert sorted(got) == [1, 2] and len(got) == 2
 
 
 class Cache:

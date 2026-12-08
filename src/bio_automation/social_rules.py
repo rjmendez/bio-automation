@@ -54,6 +54,7 @@ RULES: tuple[Rule, ...] = (
     Rule("alerts", True, None, "A failed run, a blocked post or a tripped breaker is written to the alerts log (and passed to the alert command, if set)."),
     Rule("ledger_integrity", True, None, "The ledger is checked before a post and backed up daily; a corrupt line stops posting."),
     Rule("variety", True, 3, "No two of the last <value> posts share a kind of organism, place or day-of-week theme when another draft is eligible."),
+    Rule("expected_likes", True, 4, "Observations are drafted in order of how much engagement similar organisms have earned on Bluesky (the most first): each kind's average is shrunk toward the overall average with weight <value>, and the lean is applied under variety so a just-posted kind is still demoted."),
     Rule("seasonal_boost", False, None, "Observations from the current season of any year are drafted first."),
     Rule("photo_cache_cap", True, 10, "The downloaded iNat photo cache is kept under <value> GB: the oldest photos are deleted first."),
 )

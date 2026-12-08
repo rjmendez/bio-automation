@@ -1,18 +1,25 @@
-"""Taste for the Bluesky posts: variety, a soft seasonal lean, and a cap on the downloaded photo cache (rules variety, seasonal_boost,
-photo_cache_cap).
+"""Taste for the Bluesky posts: variety, a lean toward what engages, a soft seasonal lean, and a cap on the downloaded photo cache
+(rules variety, expected_likes, seasonal_boost, photo_cache_cap).
 
-  variety          (order, priority 60, LAST)  candidates of the same genus as any of the last N posted drafts move to the END of the list.
   seasonal_boost   (order, priority 40, first)  candidates photographed within +-SEASON_DAYS of today's day of the year (any year) move to the FRONT.
+  expected_likes   (order, priority 45, middle)  candidates are sorted by how much engagement their kind of organism has earned, most first,
+                                         but one whose CLASS is among the last N posted waits behind the classes that are not, so the engagement
+                                         lean ranks within a rotation and cannot fill a bounded window from a single class.
+  variety          (order, priority 60, LAST)  candidates of the same genus as any of the last N posted drafts move to the END of the list.
   photo_cache_cap  (maintenance, 80)     settings.INAT_BEST_PHOTO_DIR is kept under <value> GB: least recently used files first, never one
                                          a pending (drafted/approved) draft still names, never anything outside that directory.
 
-The two order hooks only reorder (stable, nothing is removed), so a short list is never made shorter. The taxonomy comes from the hook
-context when it has one, else from the cache file settings.OBS_TAXONOMY_FILE, read tolerantly: a missing or broken file is no change."""
+The three order hooks only reorder (stable, nothing is removed), so a short list is never made shorter and every candidate is still drafted in
+time. But a drafting run takes only the top of the ordered list, so the order decides which candidates are drafted SOONEST: expected_likes keeps
+classes rotating and variety (LAST) keeps genera rotating, and it is that rotation -- not the reorder-only property -- that stops one clade from
+taking a whole week however well it engages. The taxonomy comes from the hook context when it has one, else from the cache file
+settings.OBS_TAXONOMY_FILE, read tolerantly: a missing or broken file is no change."""
 from __future__ import annotations
 
 import datetime as dt
 import json
 import os
+import statistics
 from pathlib import Path
 from typing import Iterable
 
@@ -23,6 +30,9 @@ SEASON_DAYS = 15
 BYTES_PER_GB = 1024 ** 3
 DEFAULT_LAST_N = 3
 DEFAULT_CAP_GB = 10
+DEFAULT_SHRINK = 4                                    # empirical-Bayes weight: a kind's own average counts fully only after this many posts
+EXPECTED_ROUND = 1                                   # expected-engagement scores are bucketed to this many decimals so near-ties keep their incoming order
+ENGAGEMENT_RANKS = ("kingdom", "phylum", "class", "order", "family", "genus")   # coarse -> fine; each level pulls the estimate toward its own kind's mean
 
 
 # --------------------------------------------------------------------------------------------------- taxonomy
@@ -130,6 +140,81 @@ def seasonal_boost(ctx: dict):
     return None
 
 
+# --------------------------------------------------------------------------------------------------- expected engagement
+
+def _rank(entry: dict, rank: str) -> str | None:
+    """The name of the observation's taxon at `rank`: a lineage ancestor at that rank, or the taxon itself when it sits at that rank. At genus,
+    a species-or-lower taxon with no genus ancestor falls back to the first word of its name -- the same grouping variety's genus_of uses."""
+    tx = entry.get("taxon") if isinstance(entry, dict) else None
+    for node in (tx or {}).get("lineage") or []:
+        if isinstance(node, dict) and node.get("rank") == rank and node.get("name"):
+            return node["name"]
+    if isinstance(tx, dict) and tx.get("rank") == rank and tx.get("name"):
+        return tx["name"]
+    if rank == "genus" and isinstance(tx, dict) and tx.get("rank") in ("species", "subspecies", "variety", "form", "hybrid") and tx.get("name"):
+        return str(tx["name"]).split()[0]
+    return None
+
+
+def _clade(entry: dict) -> str | None:
+    """The coarse coverage unit of an observation for rotation: its class, else its kingdom, else None."""
+    return _rank(entry, "class") or _rank(entry, "kingdom")
+
+
+def _expected_table(ledger, taxonomy: dict, k: int) -> dict | None:
+    """The engagement history as {prior, groups, k}: prior is the overall mean score of every posted snapshot; groups maps (rank, name) to
+    [posts, total score] for each kind of organism those posts belonged to. None when there is no engagement snapshot yet (so no reordering)."""
+    from . import social_engagement as se
+
+    snaps = se.latest_per_post(se.read_snapshots())
+    if not snaps:
+        return None
+    lead = se.taxonomy_keys(ledger)                                  # {draft_id: lead observation id}
+    groups: dict[tuple[str, str], list[int]] = {}
+    for s in snaps:
+        obs = lead.get(s.get("draft_id"))
+        ent = _entry(taxonomy, obs) if obs is not None else {}
+        sc = se.score(s)
+        for rank in ENGAGEMENT_RANKS:
+            name = _rank(ent, rank)
+            if name:
+                g = groups.setdefault((rank, name), [0, 0])
+                g[0] += 1
+                g[1] += sc
+    return {"prior": statistics.mean(se.score(s) for s in snaps), "groups": groups, "k": max(1, int(k))}
+
+
+def _expected_score(table: dict, entry: dict) -> float:
+    """The expected engagement for an observation: starting from the overall average, each taxonomic level from kingdom down to genus pulls
+    the estimate toward that kind's own average, shrunk by the weight k (a level with few posts barely moves it)."""
+    est = float(table["prior"])
+    k = table["k"]
+    for rank in ENGAGEMENT_RANKS:
+        name = _rank(entry, rank)
+        g = table["groups"].get((rank, name)) if name else None
+        if g:
+            posts, total = g
+            est = (total + k * est) / (posts + k)
+    return est
+
+
+def expected_likes(ctx: dict):
+    taxonomy = _taxonomy(ctx)
+    if not taxonomy:
+        return None
+    k = ctx["rules"].value("expected_likes") or DEFAULT_SHRINK
+    table = _expected_table(ctx["ledger"], taxonomy, k)
+    if table is None:
+        return None                                                  # no engagement history yet: leave the order alone
+    n = ctx["rules"].value("variety") or DEFAULT_LAST_N
+    recent_classes = {_clade(_entry(taxonomy, o)) for o in recent_posted_obs(ctx["ledger"], n)} - {None}
+    scored = {o: _expected_score(table, _entry(taxonomy, o)) for o in ctx["candidates"]}
+    # a class posted in the last n drafts waits behind classes that were not (coverage rotation); engagement ranks within each group; stable,
+    # so equal-score and unknown-kind candidates keep their incoming order. Nothing is removed.
+    ctx["candidates"].sort(key=lambda o: (_clade(_entry(taxonomy, o)) in recent_classes, -round(scored[o], EXPECTED_ROUND)))
+    return None
+
+
 # --------------------------------------------------------------------------------------------------- photo cache cap
 
 def _is_link(p: Path) -> bool:
@@ -222,7 +307,9 @@ def photo_cache_cap(ctx: dict):
 
 
 def register_hooks() -> None:
-    # seasonal_boost first, variety LAST: a stable partition run later wins, and a recently posted genus must stay demoted even in season
+    # seasonal_boost first, then expected_likes, variety LAST: a stable reorder run later wins, so a recently posted genus stays demoted
+    # however well its kind engages, and the engagement lean in turn wins over the seasonal lean.
     social_hooks.register("seasonal_boost", "order", seasonal_boost, rule="seasonal_boost", priority=40)
+    social_hooks.register("expected_likes", "order", expected_likes, rule="expected_likes", priority=45)
     social_hooks.register("variety", "order", variety, rule="variety", priority=60)
     social_hooks.register("photo_cache_cap", "maintenance", photo_cache_cap, rule="photo_cache_cap", priority=80)
