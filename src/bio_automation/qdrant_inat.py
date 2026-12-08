@@ -134,11 +134,15 @@ def write_snapshot(cache_file: Path, out: Path) -> dict:
                    encoding="utf-8")
     os.replace(tmp, out)
 
-    def edge(p: dict) -> int:
-        d = p.get("dims") or {}
-        return max(d.get("width") or 0, d.get("height") or 0)
-    usable = sum(1 for o in observations if any(p.get("license") and edge(p) >= 1000 for p in o["photos"]))
-    return {"observations": len(observations), "with_licensed_1000px_photo": usable, "out": str(out)}
+    def usable(o: dict) -> bool:                                  # exactly social.inat_photo_candidates: the biggest licensed photo by area, then its long edge
+        best = None
+        for p in o["photos"]:
+            d = p.get("dims") or {}
+            w, h = d.get("width") or 0, d.get("height") or 0
+            if p.get("license") and (best is None or w * h > best[0]):
+                best = (w * h, max(w, h))
+        return best is not None and best[1] >= 1000
+    return {"observations": len(observations), "with_licensed_1000px_photo": sum(1 for o in observations if usable(o)), "out": str(out)}
 
 
 def _page(get: Callable[[str], dict], wait: Callable[[], None], login: str, *, id_above: int, updated_since: str | None = None,
