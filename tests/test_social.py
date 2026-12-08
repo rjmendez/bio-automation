@@ -341,6 +341,13 @@ CONTEXT = {"common_name": "Lattice Orbweaver", "scientific_name": "Araneus thadd
 
 
 class TestDescribe:
+    def test_the_vision_request_bounds_num_ctx_so_the_model_loads_beside_the_text_model(self, tmp_path):
+        img = jpeg(tmp_path / "1.jpg")
+        api = FakeOllama()
+        social.describe(img, CONTEXT, model="vis:1", api=api)
+        path, body = api.calls[0]
+        assert path == "/api/chat" and body["options"]["num_ctx"] == social.settings.VISION_NUM_CTX
+
     def test_alt_text_comes_from_the_model_with_every_fact_in_the_prompt(self, tmp_path):
         img = jpeg(tmp_path / "1.jpg", size=(2000, 1000))
         api = FakeOllama(content="  A spider rests\n at the centre of its web. ")
