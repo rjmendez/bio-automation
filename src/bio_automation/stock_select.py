@@ -483,7 +483,7 @@ def tag_queue(queue_json: Path, raw_root: Path, out_csv: Path, *, observations: 
     return rows
 
 
-# ---- publish: retouched full-size renders, validated against the Stock standard, hardlinked into the review gallery ----
+# ---- publish: full-size renders, validated against the Stock standard, linked into the gallery (owner-edited to the dated tree, Auto to _review) ----
 
 def shipped_megapixels(item: dict, render_dir: Path | None = None) -> tuple[float, str]:
     """(MP, source) of what a queue item will ship as: its render under render_dir if present ('render'), else out_w x out_h ('export'),
@@ -501,6 +501,16 @@ def shipped_megapixels(item: dict, render_dir: Path | None = None) -> tuple[floa
 
 
 ENHANCED_SUFFIX = "-Enhanced-NR"
+REVIEW_AUTO_SUBTREE = "_review/auto"       # where an un-edited (Auto) render is held for the owner, kept out of the dated gallery the poster reads
+
+
+def owner_edited(raw: str, render: str = "") -> bool:
+    """True when a Stock candidate is the owner's own hand-edit, by the only signal that survives into the gallery at link time: the literal
+    ENHANCED_SUFFIX ("-Enhanced-NR") in the source raw name or the render name. render_name() strips the suffix before appending the catalog
+    id, so this is normally the source name; the render name is checked too in case a producer keeps the marker. A plain Auto render carries
+    neither and is not an owner edit (lightcraft_mcp.render_retouched's owner_edited flag is not persisted to the csv or the render, so it is
+    not available here)."""
+    return ENHANCED_SUFFIX in Path(raw).stem or ENHANCED_SUFFIX in Path(render).stem
 
 
 def frame_stem(raw: str) -> str:
@@ -595,11 +605,15 @@ def link_into_gallery(render: Path, link: Path, same_drive=_same_drive) -> str:
 def publish_candidates(rows_csv: Path, raw_root: Path, render_dir: Path, gallery_dir: Path, *, plain_decode: bool = False,
                        floor_path: Path | None = None, adobe_csv: Path | None = None, queue: object | None = None,
                        other_galleries: list[Path] | None = None, not_published_csv: Path | None = None) -> dict:
-    """Link every stock_candidate row's RETOUCHED render into gallery_dir/<year>/<year-month>/ (the layout of the existing Stock gallery).
+    """Link every stock_candidate row's render into the gallery, with an owner-edit provenance gate: a render carrying the owner's hand-edit
+    marker (owner_edited: the literal ENHANCED_SUFFIX "-Enhanced-NR" in the source or render name) goes to gallery_dir/<year>/<year-month>/
+    (the layout of the existing Stock gallery, where the Bluesky poster draws from); an un-marked Auto render (LightCraft develop.auto, nobody
+    hand-edited it) is instead routed to gallery_dir/<REVIEW_AUTO_SUBTREE>/<year>/ for the owner to review and NEVER linked into the dated
+    tree -- it is listed in 'rerouted' and recorded in not_published_csv (status "auto").
 
-    The retouched render (LightCraft develop + export, full size, q95, sRGB, no location) is produced outside this package and expected at
+    The render (LightCraft develop + export, full size, q95, sRGB, no location) is produced outside this package and expected at
     render_dir/<year>/<day>/<render_name>. A candidate without one is reported in 'missing' and NOT shipped: a plain raw decode is flat and
-    un-retouched, so it is only produced when plain_decode=True is passed explicitly.
+    un-edited, so it is only produced when plain_decode=True is passed explicitly.
 
     Nothing is linked without its Stock label: each render must pass bundle.validate_jpeg('stock'), the exposure floor (median luma >= luma_p10 of
     the approved exports) and inat_stock.label_problems; its title/caption/keywords are then written INTO the file (XMP + IPTC), read back and
@@ -635,7 +649,7 @@ def publish_candidates(rows_csv: Path, raw_root: Path, render_dir: Path, gallery
     with open(rows_csv, newline="", encoding="utf-8") as f:
         picks = [r for r in csv.DictReader(f) if r["stock_candidate"] == "True"]
     decoded = linked = 0
-    missing, failed, refused, skipped, shipped = [], [], [], [], []
+    missing, failed, refused, skipped, shipped, rerouted = [], [], [], [], [], []
     record: list[dict] = []
     touched_folders: set[str] = set()
     twins = collapse_raw_variants([r for r in picks if "id" in r])
@@ -647,7 +661,8 @@ def publish_candidates(rows_csv: Path, raw_root: Path, render_dir: Path, gallery
             record.append({"raw": r["raw"], "name": name, "status": "skipped", "reason": skipped[-1]["error"]})
             continue
         dest = Path(render_dir) / r["day"][:4] / r["day"] / name
-        sub = Path(r["day"][:4]) / r["day"][:7]
+        edited = owner_edited(r["raw"], name)                      # the owner's hand-edit (-Enhanced-NR) vs a plain Auto render
+        sub = Path(r["day"][:4]) / r["day"][:7] if edited else Path(REVIEW_AUTO_SUBTREE) / r["day"][:4]
         link = gallery_dir / sub / name
         label = row_label(r)
         try:
@@ -667,7 +682,7 @@ def publish_candidates(rows_csv: Path, raw_root: Path, render_dir: Path, gallery
             if not (dest.is_file() and dest.stat().st_size):
                 if not plain_decode:
                     missing.append(r["raw"])
-                    record.append({"raw": r["raw"], "name": name, "status": "missing", "reason": f"no retouched render at {dest}"})
+                    record.append({"raw": r["raw"], "name": name, "status": "missing", "reason": f"no render at {dest}"})
                     continue
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 export_stock_jpeg(Path(raw_root) / r["raw"], dest)
@@ -691,11 +706,18 @@ def publish_candidates(rows_csv: Path, raw_root: Path, render_dir: Path, gallery
             link.parent.mkdir(parents=True, exist_ok=True)
             if own and not os.path.samefile(dest, link):         # this render's own earlier link: re-embedding gave the render a new inode
                 link.unlink()
-            if not link.exists():
+            newly_linked = not link.exists()
+            if newly_linked:
                 link_into_gallery(dest, link)
-                linked += 1
-                touched_folders.add(f"{r['day'][:4]}/{r['day'][:7]}")
-            shipped.append((name, label))
+            if edited:
+                if newly_linked:
+                    linked += 1
+                    touched_folders.add(f"{r['day'][:4]}/{r['day'][:7]}")
+                shipped.append((name, label))
+            else:                                                # Auto render: held for the owner, kept out of the dated tree the poster reads
+                rerouted.append({"raw": r["raw"], "link": str(link)})
+                record.append({"raw": r["raw"], "name": name, "status": "auto", "reason": f"no owner-edit marker ({ENHANCED_SUFFIX}); routed "
+                               f"to {REVIEW_AUTO_SUBTREE} for review, kept out of the dated gallery"})
         except (ExportBoundsError, LabelError, OSError, ValueError) as e:
             failed.append({"raw": r["raw"], "error": f"{type(e).__name__}: {e}"})
             record.append({"raw": r["raw"], "name": name, "status": "failed", "reason": failed[-1]["error"]})
@@ -711,5 +733,5 @@ def publish_candidates(rows_csv: Path, raw_root: Path, render_dir: Path, gallery
         queue.publish(topics.GALLERY_REINDEX, {"gallery_dir": str(gallery_dir), "folders": sorted(touched_folders)})
         queued = True
     return {"candidates": len(picks), "plain_decoded": decoded, "linked": linked, "missing": missing, "failed": failed,
-            "refused": refused, "skipped": skipped, "adobe_csv_rows": len(shipped), "queued_reindex": queued,
+            "refused": refused, "skipped": skipped, "rerouted": rerouted, "adobe_csv_rows": len(shipped), "queued_reindex": queued,
             "not_published_csv": str(not_published_csv)}

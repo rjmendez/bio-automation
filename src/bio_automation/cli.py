@@ -208,8 +208,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_stock_pub = sub.add_parser(
         "stock-publish",
-        help="Hardlink the csv's Stock candidates' RETOUCHED full-size renders (render-dir/<year>/<day>/<day>_<stem>.jpg) into the gallery "
-             "as <year>/<year-month>/, after validating each against the Stock standard. Candidates with no render are reported, not shipped.")
+        help="Link the csv's Stock candidates' full-size renders (render-dir/<year>/<day>/<day>_<stem>.jpg) into the gallery, after validating "
+             "each against the Stock standard. A render carrying the owner's hand-edit marker (-Enhanced-NR) goes to <year>/<year-month>/ (where "
+             "the poster draws from); an un-marked Auto render is routed to _review/auto/ for review, never the dated tree. No render: reported, not shipped.")
     p_stock_pub.add_argument("csv")
     p_stock_pub.add_argument("--raw-root", required=True)
     p_stock_pub.add_argument("--render-dir", required=True)

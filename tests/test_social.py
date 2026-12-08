@@ -148,6 +148,53 @@ class TestSelection:
         assert social.order_candidates(cands, exclude={2}, seed="2026-10-21") == order
 
 
+# ----------------------------------------------------------------------------------------------------------- edited-first selection
+
+class TestEditedFirst:
+    """social.edited_first collapses a frame's plain/-Enhanced-NR twins to the owner's edit and leads with the edits."""
+
+    def test_edit_wins_its_frame_and_leads(self):
+        # DSC_4296 has a plain and an -Enhanced-NR twin (one frame_stem): the edit wins the frame. DSC_1000 is a plain-only frame whose
+        # stem sorts BEFORE DSC_4296, so the edited-first ordering (not just the sorted order) is what puts the edit at the head.
+        rels = ["2025/2025-06/DSC_1000 (2025_06_08 09_00_00 UTC).jpg",
+                "2025/2025-06/DSC_4296 (2025_06_08 22_03_07 UTC).jpg",
+                "2025/2025-06/DSC_4296-Enhanced-NR (2025_06_08 22_03_07 UTC).jpg"]
+        assert social.edited_first(rels) == ["2025/2025-06/DSC_4296-Enhanced-NR (2025_06_08 22_03_07 UTC).jpg",
+                                             "2025/2025-06/DSC_1000 (2025_06_08 09_00_00 UTC).jpg"]
+
+    def test_plain_frame_alone_is_still_chosen(self):
+        # positive twin of the above: with no -Enhanced-NR twin, the plain frame survives and is returned unchanged.
+        rels = ["2025/2025-06/DSC_4296 (2025_06_08 22_03_07 UTC).jpg"]
+        assert social.edited_first(rels) == ["2025/2025-06/DSC_4296 (2025_06_08 22_03_07 UTC).jpg"]
+
+    def test_two_distinct_frames_both_survive(self):
+        # negative: two different frame_stems are not collapsed; both -Enhanced-NR edits survive, sorted order kept.
+        rels = ["2025/2025-06/DSC_5000-Enhanced-NR (2025_06_08).jpg",
+                "2025/2025-06/DSC_4296-Enhanced-NR (2025_06_08).jpg"]
+        assert social.edited_first(rels) == ["2025/2025-06/DSC_4296-Enhanced-NR (2025_06_08).jpg",
+                                             "2025/2025-06/DSC_5000-Enhanced-NR (2025_06_08).jpg"]
+
+    def test_draft_month_leads_each_post_with_the_edit(self, tmp_path):
+        # end to end: the edit twin of obs 1 leads its post; obs 2 has only a plain frame (positive twin) and that plain frame leads.
+        g = tmp_path / "gallery"
+        index = {"files": {}}
+        files = {"2024/2024-10/DSC_1 (2024_10_01).jpg": 1, "2024/2024-10/DSC_1-Enhanced-NR (2024_10_01).jpg": 1,
+                 "2024/2024-10/DSC_2 (2024_10_01).jpg": 2}
+        for rel, obs in files.items():
+            jpeg(g / rel, size=(300, 200))
+            index["files"][rel] = obs
+        ledger = Ledger(tmp_path / "ledger.jsonl")
+        report = social.draft_month(index, ledger, today=dt.date(2026, 10, 21), gallery_dir=g, drafts_dir=tmp_path / "drafts",
+                                    keep_pending=2, model="vis:1", fetch=RecordingFetch({1: observation(1), 2: observation(2)}),
+                                    read_label=labels, describe_fn=RecordingDescribe(), pick_model=no_model, style_source=lambda: None)
+        assert sorted(report["drafted"]) == ["2026-10-obs1", "2026-10-obs2"]
+        leads = {d: social.load_draft(tmp_path / "drafts" / d)["images"][0]["source"] for d in report["drafted"]}
+        assert leads == {"2026-10-obs1": "2024/2024-10/DSC_1-Enhanced-NR (2024_10_01).jpg",
+                         "2026-10-obs2": "2024/2024-10/DSC_2 (2024_10_01).jpg"}
+        # obs 1's post carries ONE image: the plain twin was collapsed into its edit
+        assert len(social.load_draft(tmp_path / "drafts" / "2026-10-obs1")["images"]) == 1
+
+
 # ----------------------------------------------------------------------------------------------------------- images
 
 class TestPrepareImage:
