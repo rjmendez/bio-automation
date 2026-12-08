@@ -425,6 +425,26 @@ class World:
         return self.fake.collections[name]["points"]
 
 
+class TestSnapshot:
+    def test_write_snapshot_adds_dims_and_inat_photo_candidates_reads_it(self, tmp_path):
+        import json as _json
+
+        from bio_automation import social
+        cache = tmp_path / "full.json"
+        cache.write_text(_json.dumps({"login": "rj", "last_sync": "2026-12-08", "observations": {
+            "1": {"id": 1, "observed_on": "2026-05-01", "photos": [{"id": 11, "w": 2048, "h": 1536, "license": "cc-by"}]},
+            "2": {"id": 2, "observed_on": "2026-05-02", "photos": [{"id": 22, "w": 800, "h": 600, "license": "cc-by"}]},      # too small
+            "3": {"id": 3, "observed_on": "2026-05-03", "photos": [{"id": 33, "w": 3000, "h": 2000, "license": None}]},       # unlicensed
+        }, "places": {}}), encoding="utf-8")
+        out = tmp_path / "snap.json"
+        assert qi.write_snapshot(cache, out) == {"observations": 3, "with_licensed_1000px_photo": 1, "out": str(out)}
+        doc = _json.loads(out.read_text(encoding="utf-8"))
+        assert [o["id"] for o in doc["observations"]] == [1, 2, 3]
+        assert doc["observations"][0]["photos"][0]["dims"] == {"width": 2048, "height": 1536}
+        cands = social.inat_photo_candidates(out, min_edge=1000, exclude=frozenset())    # end to end: the consumer the drafter uses
+        assert set(cands) == {1} and cands[1]["photo_id"] == 11 and cands[1]["edge"] == 2048
+
+
 class TestSync:
     def test_the_first_run_writes_both_collections_with_the_right_vectors_and_payloads(self, tmp_path):
         w = World(tmp_path)
