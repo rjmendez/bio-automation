@@ -680,6 +680,8 @@ def alt_text_prompt(context: dict) -> str:
     lines += ["", "Write alt text for this photograph for someone who cannot see it. Rules:",
               "- Start with the subject itself, named as above (e.g. 'A spotted lanternfly perched on...'). Never start with 'The image' or 'This photo'.",
               "- Describe only what is visible: the organism or part shown, pose, colours, what it is on, background, light.",
+              "- If the organism itself appears dead (a carcass, roadkill, or otherwise plainly deceased), say so plainly; do not soften it or leave it out. "
+              "This does not apply to dead plant matter or ground it may be shown on (a dead leaf, decaying wood) when the organism itself is alive.",
               "- Use the facts above to name things, but add no other facts (no habitat, behaviour or species traits that are not visible).",
               "- Do not repeat the date or the place: the post already shows them.",
               "- Answer with the alt text only, as plain text: no JSON, no quotes, no labels."]
@@ -763,8 +765,8 @@ def describe(image: Path, context: dict, *, model: str, api: Callable = _ollama)
     messages = [{"role": "user", "content": alt_text_prompt(context), "images": [base64.b64encode(buf.getvalue()).decode()]}]
 
     def ask() -> str:
-        r = api("/api/chat", {"model": model, "stream": False, "think": False, "keep_alive": "10m", "options": {"temperature": 0},
-                              "messages": messages})
+        r = api("/api/chat", {"model": model, "stream": False, "think": False, "keep_alive": "10m",
+                              "options": {"temperature": 0, "num_ctx": settings.VISION_NUM_CTX}, "messages": messages})
         _require_gpu(model, api)
         return r.get("message", {}).get("content") or ""
 

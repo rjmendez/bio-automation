@@ -48,6 +48,7 @@ RULES: tuple[Rule, ...] = (
     Rule("alt_text_privacy", True, None, "Alt text never repeats a private place: a draft whose alt text names a place the post does not show is not drafted."),
     Rule("live_recheck", True, None, "Just before a post is sent its observation is read from iNat again; a deleted, casual or changed one is withdrawn."),
     Rule("image_floor", True, None, "A draft whose photos fall below the quality floor (size, sharpness) is not drafted or posted."),
+    Rule("alive_check", True, None, "A draft whose alt text describes the photographed organism itself as dead (not dead plant matter it is on) is not drafted or posted."),
     Rule("pause_switch", True, None, "A PAUSED file in the social folder stops every scheduled post until the file is removed."),
     Rule("circuit_breaker", True, 3, "After <value> failed runs in a row posting stops until `bio social-breaker-reset` (or the next successful dry check)."),
     Rule("verify_posts", True, None, "After a post is sent it is read back from Bluesky; a post that is not there is reported."),

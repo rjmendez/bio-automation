@@ -1257,6 +1257,12 @@ class TestStyleWiring:
         _, embed = social.embedder(api=RecordingEmbedApi(vram=100))
         assert embed(["abc"]) == [[3.0]]
 
+    def test_prompt_instructs_the_model_to_say_plainly_when_the_subject_is_dead(self):
+        lines = social.alt_text_prompt(CONTEXT).splitlines()
+        assert ("- If the organism itself appears dead (a carcass, roadkill, or otherwise plainly deceased), say so plainly; do not soften it "
+                "or leave it out. This does not apply to dead plant matter or ground it may be shown on (a dead leaf, decaying wood) when the "
+                "organism itself is alive.") in lines
+
     def test_prompt_carries_the_rules_examples_and_name_and_drops_the_generic_length(self):
         styled = social.alt_text_prompt({**CONTEXT, "style": {"rules": ["Length: about 118 characters.", "No emoji."],
                                                               "examples": ["A red and black spotted beetle hunting.", "A spider on a web."]}})

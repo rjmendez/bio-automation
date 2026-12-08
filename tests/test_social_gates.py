@@ -171,6 +171,59 @@ class TestImageFloor:
         assert [(h.name, v.action) for h, v in on] == [("image_floor", "reject")]
 
 
+# -------------------------------------------------------------------------------------------------------------- alive_check
+
+class TestAliveCheck:
+    def verdict(self, alt):
+        return social_gates.alive_check({"alt": alt})
+
+    @pytest.mark.parametrize("alt,word", [
+        ("A dead monarch butterfly lying on the pavement.", "dead"),
+        ("A deceased vole found beside the trail.", "deceased"),
+        ("The carcass of a white-tailed deer in the brush.", "carcass"),
+        ("Roadkill opossum on the shoulder of the road.", "roadkill"),
+        ("A decomposing salamander among the leaf litter.", "decomposing"),
+        ("A lifeless hummingbird on the porch step.", "lifeless"),
+        ("The corpse of a garter snake near the fence.", "corpse"),
+    ])
+    def test_a_dead_subject_is_rejected_naming_the_word(self, alt, word):
+        assert self.verdict(alt) == Verdict("reject", f"alt text describes the subject as {word}")
+
+    def test_several_death_words_are_all_named(self):
+        v = self.verdict("The decomposing carcass of a vole, clearly dead, on the trail.")
+        assert v == Verdict("reject", "alt text describes the subject as carcass / dead / decomposing")
+
+    @pytest.mark.parametrize("alt", [
+        "A lattice orbweaver spider in a web, legs spread wide.",
+        "A beetle crossing a patch of decaying wood.",
+        "A spider resting on a dead leaf in the afternoon light.",
+        "A moth perched on a dead branch near the forest floor.",
+        "A millipede among the leaf litter and decomposing wood.",
+        "A jumping spider on a bed of dead grass.",
+    ])
+    def test_a_living_subject_on_dead_plant_matter_passes(self, alt):
+        assert self.verdict(alt) is None
+
+    def test_dead_subject_words_is_case_insensitive_and_sorted_once_each(self):
+        assert social_gates.dead_subject_words("DEAD. Dead again. A carcass.") == ["carcass", "dead"]
+
+    def test_dead_subject_words_masks_the_benign_substrate_phrase_only(self):
+        # "dead" on its own subject-describing use still counts even when a benign phrase is also present
+        assert social_gates.dead_subject_words("A dead spider on a dead leaf.") == ["dead"]
+        assert social_gates.dead_subject_words("A spider on a dead leaf.") == []
+
+    def test_through_the_framework_the_rule_switches_the_gate_and_the_reject_is_audited(self, gates, audit):
+        ctx = {"obs": observation(), "obs_id": 42, "alt": "A dead cicada on the sidewalk.", "image": Path("unused")}
+        social_hooks._hooks[:] = [h for h in social_hooks._hooks if h.name == "alive_check"]
+        off = run_draft(ctx, audit, alive_check=False)
+        assert [(h.name, v.action) for h, v in off] == []
+        on = run_draft(ctx, audit, alive_check=True)
+        assert [(h.name, v) for h, v in on] == [("alive_check", Verdict("reject", "alt text describes the subject as dead"))]
+        rec = [r for r in audit.records() if r["event"] == "hook"]
+        assert [(r["name"], r["stage"], r["action"], r["reason"], r["obs_id"]) for r in rec] == [
+            ("alive_check", "draft", "reject", "alt text describes the subject as dead", 42)]
+
+
 # ------------------------------------------------------------------------------------------------------------------ live_recheck
 
 class LiveFetch:
@@ -385,9 +438,10 @@ class TestLiveRecheck:
 def test_register_hooks_registers_the_gates_with_their_rules_and_priorities():
     social_gates.register_hooks()
     got = sorted((h.stage, h.priority, h.name, h.rule) for stage in ("draft", "pre_send") for h in social_hooks.hooks(stage))
-    assert got == [("draft", 10, "alt_text_privacy", "alt_text_privacy"), ("draft", 30, "image_floor", "image_floor"),
-                   ("pre_send", 20, "live_recheck", "live_recheck"), ("pre_send", 25, "gate_rescreen_image", "image_floor"),
-                   ("pre_send", 25, "gate_rescreen_privacy", "alt_text_privacy")]
+    assert got == [("draft", 10, "alt_text_privacy", "alt_text_privacy"), ("draft", 20, "alive_check", "alive_check"),
+                   ("draft", 30, "image_floor", "image_floor"),
+                   ("pre_send", 20, "live_recheck", "live_recheck"), ("pre_send", 25, "gate_rescreen_alive", "alive_check"),
+                   ("pre_send", 25, "gate_rescreen_image", "image_floor"), ("pre_send", 25, "gate_rescreen_privacy", "alt_text_privacy")]
 
 
 def test_every_gate_is_registered_critical_where_the_framework_supports_it(monkeypatch):
@@ -399,8 +453,9 @@ def test_every_gate_is_registered_critical_where_the_framework_supports_it(monke
     monkeypatch.setattr(social_hooks, "register", recording_register)
     social_gates.register_hooks()
     assert calls == [("alt_text_privacy", "draft", "alt_text_privacy", 10, True), ("image_floor", "draft", "image_floor", 30, True),
+                     ("alive_check", "draft", "alive_check", 20, True),
                      ("live_recheck", "pre_send", "live_recheck", 20, True), ("gate_rescreen_privacy", "pre_send", "alt_text_privacy", 25, True),
-                     ("gate_rescreen_image", "pre_send", "image_floor", 25, True)]
+                     ("gate_rescreen_image", "pre_send", "image_floor", 25, True), ("gate_rescreen_alive", "pre_send", "alive_check", 25, True)]
 
 
 # ------------------------------------------------------------------------------------------------------ privacy gate, hardened
@@ -603,17 +658,38 @@ class TestGateRescreen:
         (d / "1.jpg").unlink()
         assert rescreen(social_gates.rescreen_image, d, draft, audit) == Verdict("withdraw", "image 1 (1.jpg): image file is missing or unreadable")
 
+    def test_every_alt_text_of_the_stored_draft_is_screened_for_a_dead_subject(self, tmp_path, audit):
+        d, draft = stored_draft(tmp_path, ["A spider on a leaf.", "A dead monarch on the pavement."])
+        v = rescreen(social_gates.rescreen_alive, d, draft, audit)
+        assert v == Verdict("withdraw", "alt text of image 2 describes the subject as dead")
+        assert [(r["event"], r["draft_id"], r["gate"], r["reason"]) for r in audit.records()] == [
+            ("gate_rescreen", "2026-10-obs42", "alive_check", "alt text of image 2 describes the subject as dead")]
+
+    def test_a_dead_leaf_in_the_stored_draft_passes_rescreen_alive(self, tmp_path, audit):
+        d, draft = stored_draft(tmp_path, ["A spider on a dead leaf.", "A beetle on decaying wood."])
+        assert rescreen(social_gates.rescreen_alive, d, draft, audit) is None and audit.records() == []
+
     def test_through_the_framework_the_rules_switch_each_rescreen(self, gates, tmp_path, audit):
         social_hooks._hooks[:] = [h for h in social_hooks._hooks if h.name.startswith("gate_rescreen")]
         obs = observation(place="Kempton, PA, USA", geoprivacy="private")
         d, draft = stored_draft(tmp_path, ["In Kempton."], obs, black=(1,))
         ctx = {"draft_id": draft["draft_id"], "draft": draft, "draft_dir": d, "audit": audit}
-        both_off = social_hooks.run("pre_send", ctx, rules=rules_with(alt_text_privacy=False, image_floor=False), audit=audit)
+        both_off = social_hooks.run("pre_send", ctx, rules=rules_with(alt_text_privacy=False, image_floor=False, alive_check=False), audit=audit)
         assert both_off == []
-        only_image = social_hooks.run("pre_send", ctx, rules=rules_with(alt_text_privacy=False, image_floor=True), audit=audit)
+        only_image = social_hooks.run("pre_send", ctx, rules=rules_with(alt_text_privacy=False, image_floor=True, alive_check=False), audit=audit)
         assert [(h.name, v.action) for h, v in only_image] == [("gate_rescreen_image", "withdraw")]
-        only_alt = social_hooks.run("pre_send", ctx, rules=rules_with(alt_text_privacy=True, image_floor=False), audit=audit)
+        only_alt = social_hooks.run("pre_send", ctx, rules=rules_with(alt_text_privacy=True, image_floor=False, alive_check=False), audit=audit)
         assert [(h.name, v.action) for h, v in only_alt] == [("gate_rescreen_privacy", "withdraw")]
+
+    def test_through_the_framework_only_alive_check_withdraws_a_dead_subject(self, gates, tmp_path, audit):
+        social_hooks._hooks[:] = [h for h in social_hooks._hooks if h.name.startswith("gate_rescreen")]
+        d, draft = stored_draft(tmp_path, ["A dead cicada on the sidewalk."])
+        ctx = {"draft_id": draft["draft_id"], "draft": draft, "draft_dir": d, "audit": audit}
+        off = social_hooks.run("pre_send", ctx, rules=rules_with(alt_text_privacy=False, image_floor=False, alive_check=False), audit=audit)
+        assert off == []
+        on = social_hooks.run("pre_send", ctx, rules=rules_with(alt_text_privacy=False, image_floor=False, alive_check=True), audit=audit)
+        assert [(h.name, v) for h, v in on] == [
+            ("gate_rescreen_alive", Verdict("withdraw", "alt text of image 1 describes the subject as dead"))]
 
 
 def test_the_suite_isolates_the_downloaded_photo_cache(tmp_path):

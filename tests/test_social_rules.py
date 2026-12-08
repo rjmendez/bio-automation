@@ -27,6 +27,7 @@ class TestRuleStates:
             "month_candidates": {"on": False}, "month_posting": {"on": False}, "themes": {"on": True}, "theme_day_only": {"on": True},
             "theme_species_first": {"on": True}, "lower_quality_photos": {"on": True, "value": 1000}, "prints_first": {"on": True}, "year_rotation": {"on": True}, "skip_casual": {"on": True},
             "strip_review_claim": {"on": True}, "alt_text_privacy": {"on": True}, "live_recheck": {"on": True}, "image_floor": {"on": True},
+            "alive_check": {"on": True},
             "pause_switch": {"on": True}, "circuit_breaker": {"on": True, "value": 3}, "verify_posts": {"on": True}, "alerts": {"on": True},
             "ledger_integrity": {"on": True}, "variety": {"on": True, "value": 3}, "seasonal_boost": {"on": False},
             "photo_cache_cap": {"on": True, "value": 10}}

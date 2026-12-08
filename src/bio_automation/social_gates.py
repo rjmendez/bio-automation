@@ -2,6 +2,8 @@
 
   alt_text_privacy  (draft, priority 10)    an alt text never carries coordinates, a street address, or (for an observation that hides its
                                             location) a token of its place name
+  alive_check       (draft, priority 20)    an alt text that says the photographed organism itself is dead (a carcass, roadkill, otherwise
+                                            plainly deceased) is not drafted; this account posts live wildlife only (owner rule 2026-11-22)
   image_floor       (draft, priority 30)    a black, grossly under/over-exposed or far too blurry photo is not drafted
   live_recheck      (pre_send, priority 20) right before the send every observation of the draft is read from iNat again; a deleted, casual,
                                             taxon-less or re-identified one, or one whose location became hidden, withdraws the draft
@@ -155,6 +157,32 @@ def alt_text_privacy(ctx: dict) -> Verdict | None:
     leaks = alt_leaks(ctx.get("alt") or "", ctx["obs"], ctx.get("label"))
     if leaks:
         return Verdict("reject", "alt text leaks " + "; ".join(leaks))
+    return None
+
+
+# ------------------------------------------------------------------------------------------------------------- alive_check
+
+# Words that say the PHOTOGRAPHED ORGANISM (not the plant matter or ground it is shown on) is dead: a carcass, roadkill, or otherwise plainly
+# deceased. social.alt_text_prompt() asks the model to say so plainly when visible, so a clean "dead"/"deceased" in the alt text is a real
+# signal here, not noise -- except that macro wildlife shots routinely show a LIVING organism on dead plant matter ("a beetle on decaying
+# wood", "a spider on a dead leaf"), which these words must not catch; _BENIGN_SUBSTRATE masks that phrasing out first.
+DEATH_WORDS = re.compile(r"\b(dead|deceased|lifeless|decomposing|decaying|carcass|roadkill|corpse)\b", re.IGNORECASE)
+_BENIGN_SUBSTRATE = re.compile(
+    r"\b(?:dead|decaying|decomposing)\s+(?:leaf|leaves|grass|wood|bark|log|logs|branch|branches|stick|sticks|twig|twigs|tree|trees|plant|"
+    r"plants|stem|stems|flower|flowers|moss|nettle|foliage|vegetation|matter|debris|litter)\b", re.IGNORECASE)
+
+
+def dead_subject_words(alt: str) -> list[str]:
+    """Death words in `alt` that describe the photographed organism itself, sorted and lower-cased, each once; [] when clean. A "dead
+    leaf"/"decaying wood" phrase (the organism's perch, not the organism) is masked out first, so it never counts."""
+    masked = _BENIGN_SUBSTRATE.sub("", alt or "")
+    return sorted({m.group(0).lower() for m in DEATH_WORDS.finditer(masked)})
+
+
+def alive_check(ctx: dict) -> Verdict | None:
+    leaked = dead_subject_words(ctx.get("alt") or "")
+    if leaked:
+        return Verdict("reject", "alt text describes the subject as " + " / ".join(leaked))
     return None
 
 
@@ -351,11 +379,23 @@ def rescreen_image(ctx: dict) -> Verdict | None:
     return None
 
 
+def rescreen_alive(ctx: dict) -> Verdict | None:
+    """The alive_check on every alt text of the STORED draft."""
+    draft = ctx["draft"]
+    for i, image in enumerate(draft.get("images") or [], 1):
+        leaked = dead_subject_words(image.get("alt") or "")
+        if leaked:
+            return _rescreen_withdraw(ctx, "alive_check", f"alt text of image {i} describes the subject as " + " / ".join(leaked))
+    return None
+
+
 # -------------------------------------------------------------------------------------------------------------- extension
 
 def register_hooks() -> None:
     social_hooks.register("alt_text_privacy", "draft", alt_text_privacy, rule="alt_text_privacy", priority=10, critical=True)
     social_hooks.register("image_floor", "draft", image_floor, rule="image_floor", priority=30, critical=True)
+    social_hooks.register("alive_check", "draft", alive_check, rule="alive_check", priority=20, critical=True)
     social_hooks.register("live_recheck", "pre_send", live_recheck, rule="live_recheck", priority=20, critical=True)
     social_hooks.register("gate_rescreen_privacy", "pre_send", rescreen_privacy, rule="alt_text_privacy", priority=25, critical=True)
     social_hooks.register("gate_rescreen_image", "pre_send", rescreen_image, rule="image_floor", priority=25, critical=True)
+    social_hooks.register("gate_rescreen_alive", "pre_send", rescreen_alive, rule="alive_check", priority=25, critical=True)

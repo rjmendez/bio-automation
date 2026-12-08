@@ -631,7 +631,7 @@ GOLDEN = """# Bluesky digest 2026-10-23
 
 ## Rules in force
 
-- on: alerts, alt_text_privacy, auto_approve, circuit_breaker(3), daily_cap(3), image_floor, ledger_integrity, live_recheck, lower_quality_photos(1000), manual_exempt_from_cap, pause_switch, photo_cache_cap(10), prints_first, skip_casual, strip_review_claim, theme_day_only, theme_species_first, themes, variety(3), verify_posts, year_rotation
+- on: alerts, alive_check, alt_text_privacy, auto_approve, circuit_breaker(3), daily_cap(3), image_floor, ledger_integrity, live_recheck, lower_quality_photos(1000), manual_exempt_from_cap, pause_switch, photo_cache_cap(10), prints_first, skip_casual, strip_review_claim, theme_day_only, theme_species_first, themes, variety(3), verify_posts, year_rotation
 - off: month_candidates, month_posting, seasonal_boost
 
 Changes since yesterday:
