@@ -169,6 +169,19 @@ def build_parser() -> argparse.ArgumentParser:
                               help="download folder (default: env BIO_DOWNLOAD_DIR, else D:/bio-cache/downloads)")
     p_export_zip.add_argument("--name", default=None, help="zip name (default: <kind>-<n>photos-<timestamp>.zip)")
 
+    p_export_byday = sub.add_parser(
+        "export-byday",
+        help="Write a DAY-SORTED tree of the FULL-RESOLUTION originals from inat_queue.json for the "
+             "owner to hand-upload to iNaturalist (uploads nothing). Keeps each file's GPS, fills "
+             "missing GPS from the queue or the GPX track, and still exports (and lists in a needs-GPS "
+             "report) any frame that has none. Never drops a frame. See bio_automation.inat_export.")
+    p_export_byday.add_argument("queue", help="path to inat_queue.json")
+    p_export_byday.add_argument("out_dir", help="output root for the <YYYY-MM-DD>/ day tree")
+    p_export_byday.add_argument("--geotag", default=None,
+                                help="new_raw_geotags.json (geotag_new_raws output) to fill missing GPS")
+    p_export_byday.add_argument("--report", default=None,
+                                help="run-report JSON path (default: <out_dir>/export_byday_report.json)")
+
     p_flag = sub.add_parser(
         "flag-upload-set",
         help="Append `flags`/`flag_notes` columns to an iNat upload set's observations.csv: black frames (measured) plus manual per-group notes. "
@@ -694,6 +707,18 @@ def cmd_export_zip(args: argparse.Namespace) -> int:
           f"{result.size_bytes / 1e6:.1f} MB, sha256 {result.sha256}")
     print("  fetch over ssh (key auth via the existing sshd; nothing is served over HTTP from here):")
     print(f"    scp {getpass.getuser()}@{socket.gethostname()}:{result.path.as_posix()} .")
+    return 0
+
+
+def cmd_export_byday(args: argparse.Namespace) -> int:
+    from .inat_export import ExportError, export_by_day
+
+    try:
+        export_by_day(Path(args.queue), Path(args.out_dir),
+                      geotag_path=args.geotag, report_path=args.report)
+    except ExportError as e:
+        print(f"export-byday failed: {e}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -1425,6 +1450,8 @@ def main() -> int:
         return cmd_export_stock(args)
     if args.command == "export-zip":
         return cmd_export_zip(args)
+    if args.command == "export-byday":
+        return cmd_export_byday(args)
     if args.command == "flag-upload-set":
         return cmd_flag_upload_set(args)
     if args.command == "stock-calibrate":
