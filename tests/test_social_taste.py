@@ -244,6 +244,30 @@ class TestExpectedLikes:
         ledger = self.history(tmp_path, {"d100": (100, 10), "d200": (200, 0)})
         assert order(tmp_path, [2, 1], ledger=ledger) == [1, 2]          # Russula is fungi (high) and not just posted, so variety leaves it in front
 
+    def test_a_fresh_class_leads_a_recently_posted_class_even_when_the_recent_class_engages_more(self, tmp_path):
+        # only fungi have been posted and they engage well; a plant candidate of a class NOT posted recently still leads, so a single clade
+        # cannot take the whole window however well it engages (the reviewer's weekly-collapse counterexample, now guarded)
+        write_taxonomy({100: entry_full("Fungi", "Agaricomycetes", "Amanita"), 101: entry_full("Fungi", "Agaricomycetes", "Boletus"),
+                        1: entry_full("Fungi", "Agaricomycetes", "Russula"), 2: entry_full("Plantae", "Magnoliopsida", "Bellis")})
+        ledger = self.history(tmp_path, {"d100": (100, 10), "d101": (101, 10)})
+        assert order(tmp_path, [1, 2], ledger=ledger, rules=rules_with(variety=False)) == [2, 1]
+
+    def test_positive_twin_when_both_classes_were_posted_recently_engagement_decides(self, tmp_path):
+        write_taxonomy({100: entry_full("Fungi", "Agaricomycetes", "Amanita"), 200: entry_full("Plantae", "Magnoliopsida", "Taraxacum"),
+                        1: entry_full("Fungi", "Agaricomycetes", "Russula"), 2: entry_full("Plantae", "Magnoliopsida", "Bellis")})
+        ledger = self.history(tmp_path, {"d100": (100, 10), "d200": (200, 0)})      # both classes are among the recent posts, so neither waits
+        assert order(tmp_path, [2, 1], ledger=ledger, rules=rules_with(variety=False)) == [1, 2]
+
+    def test_rank_falls_back_to_the_first_word_of_a_species_name_at_genus(self):
+        sp = {"taxon": {"rank": "species", "name": "Amanita muscaria", "lineage": []}}
+        assert social_taste._rank(sp, "genus") == "Amanita"
+        assert social_taste._rank({"taxon": {"rank": "genus", "name": "Boletus", "lineage": []}}, "genus") == "Boletus"
+
+    def test_rank_does_not_invent_a_genus_for_a_coarse_taxon(self):
+        fam = {"taxon": {"rank": "family", "name": "Amanitaceae", "lineage": []}}
+        assert social_taste._rank(fam, "genus") is None
+        assert social_taste._rank({"taxon": {"rank": "species", "name": "Amanita muscaria", "lineage": []}}, "class") is None
+
     def test_the_shrinkage_weight_pulls_a_thin_estimate_toward_the_overall_average(self, tmp_path):
         ledger = Ledger(tmp_path / "l.jsonl")
         posted(ledger, "da", [10])

@@ -2,14 +2,17 @@
 (rules variety, expected_likes, seasonal_boost, photo_cache_cap).
 
   seasonal_boost   (order, priority 40, first)  candidates photographed within +-SEASON_DAYS of today's day of the year (any year) move to the FRONT.
-  expected_likes   (order, priority 45, middle)  candidates are sorted by how much engagement their kind of organism has earned, most first.
+  expected_likes   (order, priority 45, middle)  candidates are sorted by how much engagement their kind of organism has earned, most first,
+                                         but one whose CLASS is among the last N posted waits behind the classes that are not, so the engagement
+                                         lean ranks within a rotation and cannot fill a bounded window from a single class.
   variety          (order, priority 60, LAST)  candidates of the same genus as any of the last N posted drafts move to the END of the list.
   photo_cache_cap  (maintenance, 80)     settings.INAT_BEST_PHOTO_DIR is kept under <value> GB: least recently used files first, never one
                                          a pending (drafted/approved) draft still names, never anything outside that directory.
 
-The three order hooks only reorder (stable, nothing is removed), so a short list is never made shorter, and variety runs LAST so a just-posted
-kind stays demoted however well it engages -- the ranker changes the ORDER of the queue, never WHICH observations are eventually drafted, so
-weekly taxon coverage is preserved by construction. The taxonomy comes from the hook context when it has one, else from the cache file
+The three order hooks only reorder (stable, nothing is removed), so a short list is never made shorter and every candidate is still drafted in
+time. But a drafting run takes only the top of the ordered list, so the order decides which candidates are drafted SOONEST: expected_likes keeps
+classes rotating and variety (LAST) keeps genera rotating, and it is that rotation -- not the reorder-only property -- that stops one clade from
+taking a whole week however well it engages. The taxonomy comes from the hook context when it has one, else from the cache file
 settings.OBS_TAXONOMY_FILE, read tolerantly: a missing or broken file is no change."""
 from __future__ import annotations
 
@@ -140,14 +143,22 @@ def seasonal_boost(ctx: dict):
 # --------------------------------------------------------------------------------------------------- expected engagement
 
 def _rank(entry: dict, rank: str) -> str | None:
-    """The name of the observation's taxon at `rank`: a lineage ancestor at that rank, or the taxon itself when it sits at that rank."""
+    """The name of the observation's taxon at `rank`: a lineage ancestor at that rank, or the taxon itself when it sits at that rank. At genus,
+    a species-or-lower taxon with no genus ancestor falls back to the first word of its name -- the same grouping variety's genus_of uses."""
     tx = entry.get("taxon") if isinstance(entry, dict) else None
     for node in (tx or {}).get("lineage") or []:
         if isinstance(node, dict) and node.get("rank") == rank and node.get("name"):
             return node["name"]
     if isinstance(tx, dict) and tx.get("rank") == rank and tx.get("name"):
         return tx["name"]
+    if rank == "genus" and isinstance(tx, dict) and tx.get("rank") in ("species", "subspecies", "variety", "form", "hybrid") and tx.get("name"):
+        return str(tx["name"]).split()[0]
     return None
+
+
+def _clade(entry: dict) -> str | None:
+    """The coarse coverage unit of an observation for rotation: its class, else its kingdom, else None."""
+    return _rank(entry, "class") or _rank(entry, "kingdom")
 
 
 def _expected_table(ledger, taxonomy: dict, k: int) -> dict | None:
@@ -195,8 +206,12 @@ def expected_likes(ctx: dict):
     table = _expected_table(ctx["ledger"], taxonomy, k)
     if table is None:
         return None                                                  # no engagement history yet: leave the order alone
+    n = ctx["rules"].value("variety") or DEFAULT_LAST_N
+    recent_classes = {_clade(_entry(taxonomy, o)) for o in recent_posted_obs(ctx["ledger"], n)} - {None}
     scored = {o: _expected_score(table, _entry(taxonomy, o)) for o in ctx["candidates"]}
-    ctx["candidates"].sort(key=lambda o: -round(scored[o], EXPECTED_ROUND))   # stable: equal (and unknown-kind) candidates keep their incoming order
+    # a class posted in the last n drafts waits behind classes that were not (coverage rotation); engagement ranks within each group; stable,
+    # so equal-score and unknown-kind candidates keep their incoming order. Nothing is removed.
+    ctx["candidates"].sort(key=lambda o: (_clade(_entry(taxonomy, o)) in recent_classes, -round(scored[o], EXPECTED_ROUND)))
     return None
 
 
