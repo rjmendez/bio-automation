@@ -26,11 +26,12 @@ Schema type-token vocabulary (``Artifact.schema`` maps a field to a token):
 The validators check a *representative sample* of rows (first, middle, last),
 not every row, so validation stays O(1) on big exports.
 
-IMPORTANT: this module is INERT.  :data:`CONTRACTS` is an empty registry, so no
-stage is validated and no invariant runs until a stage is added to
-:data:`CONTRACTS` or a runner calls :func:`validate_inputs` /
-:func:`validate_outputs` directly.  Importing it pulls in only the standard
-library (Pillow is imported lazily, inside :func:`gps_present`).
+:data:`CONTRACTS` holds the declared stages; a stage runs validation only when a
+runner calls :func:`validate_inputs` / :func:`validate_outputs` on its contract
+(nothing here validates on import).  The first declared stage is the iNat
+day-sorted export (:data:`INAT_EXPORT_BYDAY`), driven by
+:mod:`bio_automation.inat_export`.  Importing this module pulls in only the
+standard library (Pillow is imported lazily, inside :func:`gps_present`).
 """
 from __future__ import annotations
 
@@ -460,9 +461,50 @@ def write_json_atomic(path: str | os.PathLike, obj: object) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Registry - EMPTY on purpose (see module docstring): no stage declares yet, so
-# nothing is validated and no invariant runs.  This is what makes adding this
-# module a zero-behaviour-change step.
+# Registry
 # --------------------------------------------------------------------------- #
 
-CONTRACTS: dict[str, StageContract] = {}
+# The iNat day-sorted hand-upload export (bio_automation.inat_export): reads the
+# unified review queue and writes a day-sorted tree of full-resolution JPEGs.
+#
+# The input is the real, checkable contract: inat_queue.json must be a non-empty
+# JSON list whose rows carry the fields the export consumes (src/rel/day/group),
+# no older than INAT_QUEUE_MAX_AGE_S.  The output is the day tree itself -- an
+# ``exif:`` role artifact (metadata carried inside the images, not a standalone
+# JSON/CSV file the generic validator could load), declared with the ``by_day``
+# invariant to record that the layout is day-sorted.  The exhaustive
+# postcondition (every file under a day folder, GPS never LOST relative to its
+# source, DateTimeOriginal present) runs inside inat_export's own verify pass,
+# because this generic validator cannot open JPEGs.
+INAT_QUEUE_MAX_AGE_S = 30 * 86400.0
+
+INAT_EXPORT_BYDAY = StageContract(
+    stage="inat_export_byday",
+    inputs=(
+        Artifact(
+            logical_name="inat_queue",
+            path="inat_queue.json",
+            schema={
+                "[]": True,
+                "row.src": "str",
+                "row.rel": "path",
+                "row.day": "YYYY-MM-DD",
+                "row.group": "int",
+            },
+            produced_by=None,
+            max_age_s=INAT_QUEUE_MAX_AGE_S,
+        ),
+    ),
+    outputs=(
+        Artifact(
+            logical_name="inat_byday_tree",
+            path="exif:inat-byday",
+            schema={},
+            produced_by="inat_export_byday",
+            non_empty=False,
+        ),
+    ),
+    invariants=("by_day",),
+)
+
+CONTRACTS: dict[str, StageContract] = {INAT_EXPORT_BYDAY.stage: INAT_EXPORT_BYDAY}
