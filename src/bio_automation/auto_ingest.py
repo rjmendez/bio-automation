@@ -148,13 +148,37 @@ def read_capture_info(raw_path: Path) -> CaptureInfo:
     rawpy yields a real one, and model=None (rawpy exposes no camera model).
     A CR3 rawpy cannot decode, or that yields no real timestamp, raises
     ExifReadError like any other unreadable file -- never a fabricated date.
+
+    A corrupt/truncated non-CR3 raw (Pillow raising OSError --
+    UnidentifiedImageError on an undecodable file, or OSError inside getexif()
+    on a truncated TIFF) is likewise re-raised as ExifReadError, so the caller's
+    fault-tolerant grouping routes it to the skip list rather than aborting the
+    whole volume (GAP 1).
     """
     if raw_path.suffix.lower() in _RAWPY_ONLY_EXTENSIONS:
         return _read_capture_info_cr3(raw_path)
 
-    image = Image.open(raw_path)
+    # A camera card's most obvious "bad file" is a corrupt/truncated raw (an
+    # interrupted transfer, a bad sector). Pillow raises OSError -- most often
+    # UnidentifiedImageError (a subclass of OSError) on an undecodable file, or
+    # a plain OSError inside getexif() on a truncated-but-identified TIFF -- and
+    # that is NOT ExifReadError, so without this it would propagate through
+    # group_by_capture_tolerant() and abort the whole volume. Re-raise it as
+    # ExifReadError so one bad file becomes a reported skip, never a volume
+    # abort and never a guessed date (GAP 1).
+    try:
+        image = Image.open(raw_path)
+    except OSError as exc:
+        raise ExifReadError(
+            f"{raw_path}: could not be opened as an image ({exc}) -- cannot determine "
+            "its real capture date"
+        ) from exc
     try:
         exif = image.getexif()
+    except OSError as exc:
+        raise ExifReadError(
+            f"{raw_path}: could not read EXIF ({exc}) -- cannot determine its real capture date"
+        ) from exc
     finally:
         image.close()
 
@@ -426,9 +450,14 @@ def ingest_capture_group(base_dir: Path, capture_date: dt.date, camera_model: st
 
     ensure_layout(observation_dir)
 
+    # One claimed-basename map for this group's whole source/raw/ fill: two
+    # distinct raws on the card that share a basename (different DCIM subfolders)
+    # are disambiguated rather than silently overwriting each other -- see
+    # pipeline._collision_free_name.
     copied: list[Path] = []
+    claimed: dict[str, Path] = {}
     for raw_path in raw_paths:
-        copied.extend(verified_copy_into_raw(observation_dir, raw_path))
+        copied.extend(verified_copy_into_raw(observation_dir, raw_path, claimed=claimed))
 
     gps_status = record_gps_status(observation_dir, copied)
 

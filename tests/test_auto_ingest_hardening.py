@@ -49,10 +49,13 @@ from bio_automation.pipeline import (
 # Real fixture builders
 # --------------------------------------------------------------------------- #
 
-def _tiny_raw(path: Path, when: str = "2025:08:02 10:11:12", model: str = "NIKON Z 7_2") -> None:
+def _tiny_raw(path: Path, when: str = "2025:08:02 10:11:12", model: str = "NIKON Z 7_2",
+              color: tuple[int, int, int] = (5, 6, 7)) -> None:
     """A real, valid raw (TIFF container, like a NEF) carrying a real EXIF
-    DateTime(306) and Model(272) that read_capture_info parses."""
-    img = Image.new("RGB", (4, 4), (5, 6, 7))
+    DateTime(306) and Model(272) that read_capture_info parses. *color* varies
+    the pixel bytes so two raws can share one capture group yet differ byte-for-
+    byte (used by the same-basename collision tests)."""
+    img = Image.new("RGB", (4, 4), color)
     exif = img.getexif()
     exif[306] = when
     exif[272] = model
@@ -63,6 +66,14 @@ def _tiny_raw_no_date(path: Path) -> None:
     """A real, valid image with NO DateTimeOriginal/DateTime EXIF -- the
     genuine 'unreadable date' case, not a corrupted blob."""
     Image.new("RGB", (4, 4), (1, 2, 3)).save(path, format="TIFF")
+
+
+def _corrupt_raw(path: Path) -> None:
+    """A genuinely corrupt/truncated raw: bytes Pillow cannot identify as any
+    image at all (Image.open -> PIL.UnidentifiedImageError, a subclass of
+    OSError). This is the interrupted-transfer / bad-sector case, distinct from
+    _tiny_raw_no_date (which opens fine but carries no date tag)."""
+    path.write_bytes(b"not-a-valid-image-\x00\x01\x02\x03 garbage bytes from a bad transfer")
 
 
 def _jpeg_with_gps(path: Path) -> None:
@@ -142,6 +153,93 @@ class TestFaultTolerantIngest:
 
 
 # --------------------------------------------------------------------------- #
+# GAP 1 (review): a CORRUPT/TRUNCATED raw (Image.open/getexif OSError) is a
+# skip, not a volume abort -- the review blocker. ExifReadError alone did not
+# cover PIL.UnidentifiedImageError / OSError out of Pillow.
+# --------------------------------------------------------------------------- #
+
+class TestCorruptRawTolerant:
+    def test_corrupt_raw_is_skipped_and_a_good_raw_on_the_same_card_still_ingests(self, tmp_path):
+        volume = tmp_path / "card"
+        dcim = volume / "DCIM" / "100NIKON"
+        dcim.mkdir(parents=True)
+        _tiny_raw(dcim / "A.NEF")
+        corrupt = dcim / "CORRUPT.NEF"
+        _corrupt_raw(corrupt)
+        base = tmp_path / "Bio"
+
+        result = auto_ingest_volume(volume, base)  # must NOT raise
+
+        assert result["files_ingested"] == 1
+        assert result["files_skipped"] == 1
+        [skip] = result["skipped"]
+        assert skip["path"] == str(corrupt)
+        assert skip["reason"].startswith(f"{corrupt}: could not be opened as an image (")
+        assert skip["reason"].endswith(") -- cannot determine its real capture date")
+        observation_dir = make_observation_path(base, "2025-08-02", "nikon-z-7-2")
+        assert sorted(a.file for a in scan_assets(observation_dir)) == ["source/raw/A.NEF"]
+
+    def test_all_openable_card_skips_nothing(self, tmp_path):
+        """Positive twin on the same card shape: swap the corrupt file for a
+        valid raw and nothing is skipped -- the skip above is the corrupt file,
+        not the fixture."""
+        volume = tmp_path / "card"
+        dcim = volume / "DCIM" / "100NIKON"
+        dcim.mkdir(parents=True)
+        _tiny_raw(dcim / "A.NEF")
+        _tiny_raw(dcim / "CORRUPT.NEF")  # now a valid raw at the same path
+        base = tmp_path / "Bio"
+
+        result = auto_ingest_volume(volume, base)
+
+        assert result["files_ingested"] == 2
+        assert result["files_skipped"] == 0
+        assert result["skipped"] == []
+
+    def test_read_capture_info_wraps_unidentified_image_as_exif_read_error(self, tmp_path):
+        corrupt = tmp_path / "x.NEF"
+        _corrupt_raw(corrupt)
+        with pytest.raises(ExifReadError, match=r"could not be opened as an image"):
+            read_capture_info(corrupt)
+
+    def test_read_capture_info_reads_a_valid_raw(self, tmp_path):
+        """Positive twin: the same reader returns the real (date, model) off a
+        valid raw, so the wrap above is not swallowing every call."""
+        good = tmp_path / "ok.NEF"
+        _tiny_raw(good, when="2024:01:02 03:04:05", model="NIKON Z 9")
+        info = read_capture_info(good)
+        assert info.capture_date == dt.date(2024, 1, 2)
+        assert info.camera_model == "NIKON Z 9"
+
+    def test_read_capture_info_wraps_getexif_oserror_as_exif_read_error(self, tmp_path, monkeypatch):
+        """The second OSError branch: a file Pillow identifies but whose
+        getexif() raises OSError (a truncated TIFF) is also a skip, not an
+        abort. The dependency (Pillow) is faked to raise; the unit is not."""
+        good = tmp_path / "truncated.NEF"
+        _tiny_raw(good)
+
+        real_open = Image.open
+
+        class _RaisingExif:
+            def __init__(self, img):
+                self._img = img
+
+            def getexif(self):
+                raise OSError("broken data stream when reading image file")
+
+            def close(self):
+                self._img.close()
+
+        def fake_open(path, *a, **k):
+            return _RaisingExif(real_open(path, *a, **k))
+
+        monkeypatch.setattr(Image, "open", fake_open)
+
+        with pytest.raises(ExifReadError, match=r"could not read EXIF \(broken data stream"):
+            read_capture_info(good)
+
+
+# --------------------------------------------------------------------------- #
 # GAP 2: integrity-verified copy
 # --------------------------------------------------------------------------- #
 
@@ -205,6 +303,128 @@ class TestVerifiedCopy:
 
         with pytest.raises(CopyVerificationError, match=r"size .* != source"):
             verified_copy_into_raw(folder, source)
+
+    def test_same_basename_different_source_is_disambiguated_not_overwritten(self, tmp_path):
+        """Review nit: two distinct raws sharing a basename (different DCIM
+        subfolders) must BOTH survive. With a shared claimed map the second is
+        renamed, not treated as a corrupt copy of the first and overwritten."""
+        folder = tmp_path / "obs"
+        a = tmp_path / "100CANON" / "IMG_0001.NEF"
+        b = tmp_path / "101CANON" / "IMG_0001.NEF"
+        a.parent.mkdir(parents=True)
+        b.parent.mkdir(parents=True)
+        a.write_bytes(b"AAAA-distinct-content-aaaa")
+        b.write_bytes(b"BBBB-distinct-content-bbbb")
+        raw_dir = source_raw_dir(folder)
+        claimed: dict = {}
+
+        first = verified_copy_into_raw(folder, a, claimed=claimed)
+        second = verified_copy_into_raw(folder, b, claimed=claimed)
+
+        assert first == [raw_dir / "IMG_0001.NEF"]
+        assert second == [raw_dir / "IMG_0001__101CANON.NEF"]
+        assert (raw_dir / "IMG_0001.NEF").read_bytes() == b"AAAA-distinct-content-aaaa"
+        assert (raw_dir / "IMG_0001__101CANON.NEF").read_bytes() == b"BBBB-distinct-content-bbbb"
+
+    def test_distinct_basenames_keep_their_names(self, tmp_path):
+        """Positive twin: with no basename collision the shared claimed map
+        changes nothing -- each file keeps its own name."""
+        folder = tmp_path / "obs"
+        a = tmp_path / "100CANON" / "IMG_0001.NEF"
+        b = tmp_path / "101CANON" / "IMG_0002.NEF"
+        a.parent.mkdir(parents=True)
+        b.parent.mkdir(parents=True)
+        a.write_bytes(b"AAAA-distinct-content-aaaa")
+        b.write_bytes(b"BBBB-distinct-content-bbbb")
+        raw_dir = source_raw_dir(folder)
+        claimed: dict = {}
+
+        first = verified_copy_into_raw(folder, a, claimed=claimed)
+        second = verified_copy_into_raw(folder, b, claimed=claimed)
+
+        assert first == [raw_dir / "IMG_0001.NEF"]
+        assert second == [raw_dir / "IMG_0002.NEF"]
+        assert (raw_dir / "IMG_0001.NEF").read_bytes() == b"AAAA-distinct-content-aaaa"
+        assert (raw_dir / "IMG_0002.NEF").read_bytes() == b"BBBB-distinct-content-bbbb"
+
+
+# --------------------------------------------------------------------------- #
+# GAP 2 (review): same-basename collision within one capture group -- both
+# distinct files must survive, end to end, and stay idempotent on re-ingest.
+# --------------------------------------------------------------------------- #
+
+class TestSameBasenameCollisionVolume:
+    def _colliding_card(self, tmp_path: Path) -> tuple[Path, bytes, bytes]:
+        volume = tmp_path / "card"
+        a = volume / "DCIM" / "100NIKON" / "IMG_0001.NEF"
+        b = volume / "DCIM" / "101NIKON" / "IMG_0001.NEF"
+        a.parent.mkdir(parents=True)
+        b.parent.mkdir(parents=True)
+        # Same capture date+model -> one group; different pixels -> different
+        # bytes, so losing one is detectable (rule 7).
+        _tiny_raw(a, color=(5, 6, 7))
+        _tiny_raw(b, color=(9, 9, 9))
+        a_bytes, b_bytes = a.read_bytes(), b.read_bytes()
+        assert a_bytes != b_bytes
+        return volume, a_bytes, b_bytes
+
+    def test_colliding_basenames_both_ingest_without_data_loss(self, tmp_path):
+        volume, a_bytes, b_bytes = self._colliding_card(tmp_path)
+        base = tmp_path / "Bio"
+
+        result = auto_ingest_volume(volume, base)
+
+        assert result["files_ingested"] == 2
+        assert result["files_skipped"] == 0
+        observation_dir = make_observation_path(base, "2025-08-02", "nikon-z-7-2")
+        raw_dir = source_raw_dir(observation_dir)
+        assert sorted(a.file for a in scan_assets(observation_dir)) == [
+            "source/raw/IMG_0001.NEF", "source/raw/IMG_0001__101NIKON.NEF",
+        ]
+        assert (raw_dir / "IMG_0001.NEF").read_bytes() == a_bytes
+        assert (raw_dir / "IMG_0001__101NIKON.NEF").read_bytes() == b_bytes
+
+    def test_distinct_basenames_both_ingest_under_their_own_names(self, tmp_path):
+        """Positive twin: rename the second so the basenames differ -- both
+        land under their own names, no disambiguating suffix appears."""
+        volume = tmp_path / "card"
+        a = volume / "DCIM" / "100NIKON" / "IMG_0001.NEF"
+        b = volume / "DCIM" / "101NIKON" / "IMG_0002.NEF"
+        a.parent.mkdir(parents=True)
+        b.parent.mkdir(parents=True)
+        _tiny_raw(a, color=(5, 6, 7))
+        _tiny_raw(b, color=(9, 9, 9))
+        base = tmp_path / "Bio"
+
+        result = auto_ingest_volume(volume, base)
+
+        assert result["files_ingested"] == 2
+        observation_dir = make_observation_path(base, "2025-08-02", "nikon-z-7-2")
+        assert sorted(a.file for a in scan_assets(observation_dir)) == [
+            "source/raw/IMG_0001.NEF", "source/raw/IMG_0002.NEF",
+        ]
+
+    def test_reingest_colliding_card_is_idempotent(self, tmp_path):
+        """The disambiguated name is derived from the source path, so re-ingest
+        reuses it: both files are already-present, nothing is re-copied or
+        duplicated."""
+        volume, a_bytes, b_bytes = self._colliding_card(tmp_path)
+        base = tmp_path / "Bio"
+
+        first = auto_ingest_volume(volume, base)
+        assert first["files_ingested"] == 2
+
+        second = auto_ingest_volume(volume, base)
+
+        assert second["files_ingested"] == 0
+        assert second["files_already_present"] == 2
+        observation_dir = make_observation_path(base, "2025-08-02", "nikon-z-7-2")
+        raw_dir = source_raw_dir(observation_dir)
+        assert sorted(p.name for p in raw_dir.iterdir()) == [
+            "IMG_0001.NEF", "IMG_0001__101NIKON.NEF",
+        ]
+        assert (raw_dir / "IMG_0001.NEF").read_bytes() == a_bytes
+        assert (raw_dir / "IMG_0001__101NIKON.NEF").read_bytes() == b_bytes
 
 
 # --------------------------------------------------------------------------- #

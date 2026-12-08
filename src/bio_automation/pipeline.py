@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import re
 import shutil
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -190,7 +191,39 @@ def _verified_copy_file(source: Path, destination: Path) -> None:
             f"{destination}: sha256 {dest_hash} != source {source} sha256 {source_hash} after copy")
 
 
-def verified_copy_into_raw(folder: Path, source: Path) -> list[Path]:
+def _collision_free_name(name: str, source: Path, claimed: dict[str, Path]) -> str:
+    """A destination basename for *source* that does not collide with a
+    *different* source already claimed this run.
+
+    Two distinct raws on one card can share a basename (e.g.
+    DCIM/100CANON/IMG_0001.CR3 and DCIM/101CANON/IMG_0001.CR3); both map to the
+    same ``source/raw/IMG_0001.CR3``. Without this, the second's size/hash
+    mismatch would make :func:`_verified_copy_file` treat the first as a corrupt
+    prior copy and overwrite it -- silently losing one of two distinct files
+    (last-wins). Instead the second file is disambiguated with its source's
+    parent-folder name (then a numeric tiebreaker) so both survive.
+
+    The name is derived deterministically from the source path, so a re-ingest
+    of the same card assigns the same name again and stays an idempotent
+    byte-identical skip. When *name* is free (the common case: no collision)
+    it is returned unchanged.
+    """
+    if name not in claimed:
+        return name
+    stem, suffix = Path(name).stem, Path(name).suffix
+    parent = re.sub(r"[^A-Za-z0-9]+", "-", source.parent.name).strip("-")
+    base = f"{stem}__{parent}" if parent else stem
+    candidate = f"{base}{suffix}"
+    counter = 1
+    while candidate in claimed:
+        candidate = f"{base}-{counter}{suffix}"
+        counter += 1
+    return candidate
+
+
+def verified_copy_into_raw(
+    folder: Path, source: Path, claimed: dict[str, Path] | None = None
+) -> list[Path]:
     """Integrity-checked counterpart of :func:`copy_into_raw` used by
     auto-ingest (see :func:`bio_automation.auto_ingest.ingest_capture_group`).
 
@@ -201,12 +234,24 @@ def verified_copy_into_raw(folder: Path, source: Path) -> list[Path]:
     "already exists" skip) re-copies a destination whose bytes do not match the
     source and verifies size+sha256 after every copy. ``copy_into_raw`` itself
     (the manual ``bio ingest`` path) is deliberately left unchanged.
+
+    *claimed* is an optional, caller-owned ``{destination basename: source
+    path}`` map shared across the calls that fill one ``source/raw/`` this run.
+    When given, a file whose basename a *different* source already claimed is
+    disambiguated via :func:`_collision_free_name` rather than overwriting it,
+    so two distinct raws that share a basename both survive. When omitted
+    (default), behaviour is exactly as before -- the single-call manual-style
+    case with no cross-call collision tracking.
     """
     raw_dir = source_raw_dir(folder)
     raw_dir.mkdir(parents=True, exist_ok=True)
     copied: list[Path] = []
     for file_path in discover_source_files(source):
-        destination = raw_dir / file_path.name
+        name = file_path.name
+        if claimed is not None:
+            name = _collision_free_name(name, file_path, claimed)
+            claimed[name] = file_path
+        destination = raw_dir / name
         _verified_copy_file(file_path, destination)
         copied.append(destination)
     return copied
