@@ -410,15 +410,22 @@ def month_observations(index: dict, month: int) -> dict[int, list[str]]:
 
 def edited_first(rels: list[str]) -> list[str]:
     """`rels` collapsed to ONE gallery file per camera frame, the owner's hand-edit winning over a plain twin, and the survivors ordered
-    edited-first (stable thereafter). Frames are grouped by stock_select.frame_stem; within a group a relpath whose filename carries the
-    literal stock_select.ENHANCED_SUFFIX ("-Enhanced-NR", the owner's Enhanced-NR render) is kept over one without it, so a raw frame and
-    its edited twin never both reach a post and the edit leads. The edit signal is that literal substring only: render_name() strips it
-    before appending the catalog id, so the numeric suffix carries no edit information (see stock_select.render_name)."""
+    edited-first (stable thereafter). Frames are grouped by a frame-identity key: stock_select.frame_stem with a trailing catalog id
+    stripped -- the LAST `_<digits>` group is dropped ONLY when the stem ends with TWO consecutive `_<digits>` groups (the frame number and
+    the catalog id render_name appends). A dated plain twin ('2025-06-02_DSC_3843_83') thus keys to '2025-06-02_DSC_3843', the same key as
+    its '-Enhanced-NR' edit (whose frame_stem already has no catalog id); without this strip they would land in different groups and both
+    reach a post. The path prefix is NOT part of the key (frame_stem reads only the filename), so a '_review/stock-enhanced/...-Enhanced-NR'
+    edit still unites with its dated '<year>/<year-month>/..._<id>' plain twin. Within a group a relpath whose filename carries the literal
+    stock_select.ENHANCED_SUFFIX ("-Enhanced-NR", the owner's Enhanced-NR render) is kept over one without it, so a raw frame and its edited
+    twin never both reach a post and the edit leads."""
     from .stock_select import ENHANCED_SUFFIX, frame_stem
+
+    def key(rel: str) -> str:
+        return re.sub(r"(_\d+)(_\d+)$", r"\1", frame_stem(rel))
 
     groups: dict[str, list[str]] = {}
     for rel in sorted(rels):
-        groups.setdefault(frame_stem(rel), []).append(rel)
+        groups.setdefault(key(rel), []).append(rel)
     reps = [next((m for m in members if ENHANCED_SUFFIX in Path(m).name), members[0]) for members in groups.values()]
     reps.sort(key=lambda r: ENHANCED_SUFFIX not in Path(r).name)     # stable: edited frames first, the frame-stem order kept within each class
     return reps

@@ -174,6 +174,34 @@ class TestEditedFirst:
         assert social.edited_first(rels) == ["2025/2025-06/DSC_4296-Enhanced-NR (2025_06_08).jpg",
                                              "2025/2025-06/DSC_5000-Enhanced-NR (2025_06_08).jpg"]
 
+    def test_dated_plain_and_enhanced_collapse_to_the_edit(self):
+        # real gallery names: render_name writes a plain twin as <day>_<clean>_<catalogid>.jpg but the owner's edit as
+        # <day>_<clean> (...)-Enhanced-NR.jpg (no catalog id). The key strips the trailing catalog id so the plain twin
+        # (2025-06-02_DSC_3843_83) keys the same as its edit (2025-06-02_DSC_3843): the edit wins the frame and leads.
+        # Positive twin: DSC_1000 is a plain-only _<id> frame with no edit and still survives, returned unchanged.
+        rels = ["2025/2025-06/2025-06-02_DSC_1000_55.jpg",
+                "2025/2025-06/2025-06-02_DSC_3843_83.jpg",
+                "2025/2025-06/2025-06-02_DSC_3843 (2025_06_03 19_23_22 UTC)-Enhanced-NR.jpg"]
+        assert social.edited_first(rels) == ["2025/2025-06/2025-06-02_DSC_3843 (2025_06_03 19_23_22 UTC)-Enhanced-NR.jpg",
+                                             "2025/2025-06/2025-06-02_DSC_1000_55.jpg"]
+
+    def test_review_enhanced_edit_unites_with_its_dated_plain_twin(self):
+        # a _review/stock-enhanced edit (no catalog id, different path prefix) collapses with its dated
+        # <year>/<year-month>/..._<id>.jpg plain twin: the path prefix is excluded from the key, so the edit wins the frame
+        # and is the one survivor.
+        rels = ["2025/2025-06/2025-06-02_DSC_3843_83.jpg",
+                "_review/stock-enhanced/2025-06-02_DSC_3843 (2025_06_03 19_23_22 UTC)-Enhanced-NR.jpg"]
+        assert social.edited_first(rels) == ["_review/stock-enhanced/2025-06-02_DSC_3843 (2025_06_03 19_23_22 UTC)-Enhanced-NR.jpg"]
+
+    def test_same_frame_number_different_day_stays_distinct(self):
+        # reviewer nit (positive twin of the collapse tests above): two files share the camera frame number DSC_4296 but sit in
+        # different month folders (different days) and both belong to one observation. The day stays in the key, so they are
+        # distinct frames and BOTH survive -- the catalog-id strip must not fold two real frames into one.
+        rels = ["2024/2024-06/2024-06-25_DSC_4296_18214.jpg",
+                "2025/2025-06/2025-06-02_DSC_4296_83.jpg"]
+        assert social.edited_first(rels) == ["2024/2024-06/2024-06-25_DSC_4296_18214.jpg",
+                                             "2025/2025-06/2025-06-02_DSC_4296_83.jpg"]
+
     def test_draft_month_leads_each_post_with_the_edit(self, tmp_path):
         # end to end: the edit twin of obs 1 leads its post; obs 2 has only a plain frame (positive twin) and that plain frame leads.
         g = tmp_path / "gallery"
