@@ -26,6 +26,10 @@ def env_float(name: str, default: float) -> float:
 
 # --- photo storage
 LIBRARY = env_path("BIO_LIBRARY", r"F:\Bio")                            # the raw library: <year>/<day>/<file>
+# the full-res source root the iNat queue producer resolves 'F' items from (pipeline/stages/build_inat_queue.py, inat_candidates.py:
+# root = SRC if item['src']=='F' else NAS). Its own env knob is BIO_SRC, NOT BIO_LIBRARY; the consumer (inat_export.default_roots)
+# must read the SAME knob so a relocated library cannot drift between producer and consumer. Same default as LIBRARY (F:\Bio).
+SRC = env_path("BIO_SRC", r"F:\Bio")
 EXPORT_DIR = env_path("BIO_EXPORT_DIR", r"F:\Bio-export")
 STOCK_DIR = env_path("BIO_STOCK_DIR", EXPORT_DIR / "adobe-stock")
 CACHE_DIR = env_path("BIO_CACHE_DIR", r"D:\bio-cache")

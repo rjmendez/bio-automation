@@ -16,12 +16,23 @@ before uploading.  Coordinates are never fabricated, and GPS that was already
 on a file is never stripped.
 
 Why this module and not the legacy ``build_zip``: the legacy
-``pipeline/stages/inat_export.py`` (a flat zip built from the resized
-``item.copy``, GPS from a console decision, a silent raw fallback and a 2-day
-prune) is not present in this repository -- only its design is referenced
-(see :mod:`bio_automation.inat_queue`, :mod:`bio_automation.migrate_legacy_inat_queues`).
-So this is a fresh, self-contained export; there is no ``build_zip`` here to
-keep working.
+``pipeline/stages/inat_export.py`` DOES exist (``build_zip`` at line 130, used by
+``pipeline/stages/inat_console.py``; its ``dms`` at line 56 and
+``drop_tag_segments`` at line 63).  It builds a FLAT zip from the resized
+``item.copy``, takes GPS from a console decision, has a silent raw fallback and a
+2-day prune -- none of which fit the owner's day-sorted, full-res, never-drop,
+hand-upload goal, so its layout/decision-GPS/fallback/prune are deliberately NOT
+reused, and ``build_zip`` is left intact for the console flow.  Its two pure
+helpers (``dms``, ``drop_tag_segments``) are NOT imported either, for one
+concrete reason: that module is a non-importable standalone script that binds
+``piexif`` and ``visionlib`` at module top level, and its helpers speak piexif's
+data model (``dms`` returns ``(num, den)`` rational tuples; ``drop_tag_segments``
+assumes a piexif ``load``/``dump`` round-trip downstream).  This package
+deliberately keeps ``piexif`` out of its dependencies (only Pillow is declared in
+``pyproject.toml``), so the two helpers are reimplemented Pillow-only here --
+``dms`` returning the float triple Pillow serialises, ``_strip_and_merge`` doing
+the APPn surgery against a ``PIL.Image.Exif`` block -- rather than pulling piexif
+into the package to share them.
 
 Lossless EXIF surgery (no re-encode): the full-resolution JPEG's compressed
 scan is copied byte-for-byte.  Only the APPn marker segments are rewritten --
@@ -81,12 +92,18 @@ class ExportError(RuntimeError):
 # --------------------------------------------------------------------------- #
 
 def default_roots() -> dict[str, Path]:
-    """The ``src`` token -> root directory map, from :mod:`settings` so no
-    drive letter is hardcoded here (``F`` -> ``settings.LIBRARY`` = the raw
-    library ``F:\\Bio`` by default, ``NAS`` -> ``settings.NAS`` = the NAS
-    mirror ``Y:\\Bio``; both overridable by ``BIO_LIBRARY`` / ``BIO_NAS``).
+    """The ``src`` token -> root directory map, from :mod:`settings` so no drive
+    letter is hardcoded here and the SAME knob the queue producer honours is read.
+
+    The queue producer resolves ``F`` from ``BIO_SRC`` and ``NAS`` from
+    ``BIO_NAS`` (``root = SRC if item['src']=='F' else NAS`` in
+    ``pipeline/stages/build_inat_queue.py`` and ``inat_candidates.py``), so this
+    consumer uses ``settings.SRC`` (``BIO_SRC``, default ``F:\\Bio``) and
+    ``settings.NAS`` (``BIO_NAS``, default ``Y:\\Bio``) -- NOT ``BIO_LIBRARY``,
+    which would silently diverge if the library were relocated via ``BIO_SRC``
+    alone.  Roots stay injectable (the ``roots=`` argument) for tests.
     """
-    return {"F": Path(settings.LIBRARY), "NAS": Path(settings.NAS)}
+    return {"F": Path(settings.SRC), "NAS": Path(settings.NAS)}
 
 
 def resolve_source(src: str, rel: str, roots: dict[str, Path]) -> Path:
@@ -248,6 +265,12 @@ def _export_one(item: dict, nn: int, out_dir: Path, roots: dict[str, Path],
         if coords is not None:
             _apply_gps(src_exif, coords[0], coords[1])
 
+    # The intended final GPS state: present iff the frame kept its own GPS OR we
+    # filled it from the queue/GPX.  Only "none" frames legitimately end GPS-less;
+    # the verify pass asserts GPS survives the write for every other frame, not
+    # just those whose source already had it.
+    gps_expected = gps_source in ("file", "queue", "gpx")
+
     new_bytes = _strip_and_merge(src_bytes, src_exif)
 
     stem = Path(item["rel"]).stem
@@ -263,6 +286,7 @@ def _export_one(item: dict, nn: int, out_dir: Path, roots: dict[str, Path],
         "dest": str(dest),
         "gps_source": gps_source,
         "source_had_gps": source_had_gps,
+        "gps_expected": gps_expected,
         "written": written,
     }
 
@@ -290,11 +314,12 @@ def _write_idempotent(dest: Path, data: bytes) -> bool:
 def _verify(records: list[dict]) -> list[dict]:
     """Return the list of real offenders over every written file (empty = ok).
 
-    A real error: a frame whose SOURCE had GPS but whose written file lacks it
-    (GPS lost); a written file with no readable DateTimeOriginal; a file not
-    under a ``/<YYYY-MM-DD>/`` folder; a write that no longer decodes.  A frame
-    that is legitimately GPS-less (its source had none and nothing filled it) is
-    NOT an offender.
+    A real error: a frame that SHOULD carry GPS -- its source had it OR it was
+    filled from the queue/GPX -- but whose written file lacks it (GPS lost); a
+    written file with no readable DateTimeOriginal; a file not under a
+    ``/<YYYY-MM-DD>/`` folder; a write that no longer decodes.  A frame that is
+    legitimately GPS-less (its source had none and nothing filled it) is NOT an
+    offender.
     """
     offenders: list[dict] = []
     for rec in records:
@@ -315,8 +340,10 @@ def _verify(records: list[dict]) -> list[dict]:
         except Exception as exc:  # noqa: BLE001 - any decode failure is a corrupted write
             offenders.append({"rel": rec["rel"], "reason": f"written JPEG does not decode: {exc}"})
             continue
-        if rec["source_had_gps"] and not written_has_gps:
-            offenders.append({"rel": rec["rel"], "reason": "GPS lost: source had GPS, written file does not"})
+        if rec["gps_expected"] and not written_has_gps:
+            offenders.append({
+                "rel": rec["rel"],
+                "reason": f"GPS lost: frame GPS ({rec['gps_source']}) is missing from the written file"})
     return offenders
 
 

@@ -20,8 +20,16 @@ import json
 import pytest
 from PIL import Image
 
-from bio_automation import inat_export
-from bio_automation.inat_export import ExportError, dms, export_by_day, load_gpx_geotags
+from pathlib import Path
+
+from bio_automation import inat_export, settings
+from bio_automation.inat_export import (
+    ExportError,
+    default_roots,
+    dms,
+    export_by_day,
+    load_gpx_geotags,
+)
 
 _GPS_IFD = 0x8825
 
@@ -129,6 +137,23 @@ def test_dms_exact_triples():
     assert dms(37.5) == (37.0, 30.0, 0.0)
     assert dms(-122.25) == (122.0, 15.0, 0.0)   # magnitude only; sign is the ref tag
     assert dms(41.0) == (41.0, 0.0, 0.0)
+
+
+# --------------------------------------------------------------------------- #
+# default_roots: consumer reads the producer's knob (BIO_SRC), not BIO_LIBRARY
+# --------------------------------------------------------------------------- #
+
+def test_default_roots_uses_bio_src_not_bio_library(monkeypatch):
+    # The queue producer resolves 'F' from BIO_SRC (settings.SRC). Point SRC and
+    # LIBRARY at DIFFERENT roots: default_roots must follow SRC, so a library
+    # relocated via BIO_SRC alone cannot make the consumer read a stale root.
+    monkeypatch.setattr(settings, "SRC", Path(r"X:\relocated-src"))
+    monkeypatch.setattr(settings, "LIBRARY", Path(r"Z:\stale-library"))
+    monkeypatch.setattr(settings, "NAS", Path(r"Y:\Bio-nas"))
+    roots = default_roots()
+    assert roots["F"] == Path(r"X:\relocated-src")    # follows BIO_SRC
+    assert roots["F"] != Path(r"Z:\stale-library")    # NOT BIO_LIBRARY
+    assert roots["NAS"] == Path(r"Y:\Bio-nas")         # NAS follows BIO_NAS
 
 
 # --------------------------------------------------------------------------- #
@@ -255,6 +280,48 @@ def test_export_keeps_file_gps_without_the_bug(tmp_path):
     dest = out_dir / "2026-06-03" / "g0007_01_DSC_9001.jpg"
     assert _gps_triple(dest, 2) == dms(51.5)
     assert _gps_triple(dest, 4) == dms(-0.12)
+
+
+# A frame with NO GPS of its own but a queue (neighbor) fix: GPS is FILLED, not
+# kept.  The verify postcondition must flag GPS lost here too, not only for
+# source-had-GPS frames.
+def _one_file_filled_gps_setup(tmp_path):
+    src_root = tmp_path / "F"
+    item = {"src": "F", "rel": "2026/2026-06-03/inat-LR/DSC_9100.jpg", "day": "2026-06-03",
+            "group": 8, "raw": "2026/2026-06-03/DSC_9100.NEF", "loc_source": "neighbor",
+            "lat": 48.25, "lon": 11.5}
+    _write_source(src_root, item["rel"], _make_jpeg(datetime="2026:06:03 09:30:00"))  # no file GPS
+    queue_path = _write_queue(tmp_path / "queue", [item])
+    return src_root, queue_path, tmp_path / "out"
+
+
+def test_export_filled_gps_lost_fails_loud(tmp_path, monkeypatch):
+    # Filled-from-queue GPS dropped by a writer bug must still be caught: the
+    # postcondition covers had-or-filled, not just source_had_gps.
+    src_root, queue_path, out_dir = _one_file_filled_gps_setup(tmp_path)
+
+    real = inat_export._strip_and_merge
+
+    def drop_gps(src_bytes, exif):
+        exif.get_ifd(_GPS_IFD).clear()   # the bug: writer loses the just-filled GPS
+        return real(src_bytes, exif)
+
+    monkeypatch.setattr(inat_export, "_strip_and_merge", drop_gps)
+
+    with pytest.raises(ExportError, match="GPS lost: frame GPS .queue."):
+        export_by_day(queue_path, out_dir, roots={"F": src_root})
+
+
+def test_export_fills_queue_gps_without_the_bug(tmp_path):
+    # Positive twin: same fixture, real writer -> queue GPS filled to exact dms, no raise.
+    src_root, queue_path, out_dir = _one_file_filled_gps_setup(tmp_path)
+    report = export_by_day(queue_path, out_dir, roots={"F": src_root})
+    assert report["total_exported"] == 1
+    assert report["gps_source_counts"] == {"file": 0, "queue": 1, "gpx": 0}
+    assert report["offenders"] == []
+    dest = out_dir / "2026-06-03" / "g0008_01_DSC_9100.jpg"
+    assert _gps_triple(dest, 2) == dms(48.25)
+    assert _gps_triple(dest, 4) == dms(11.5)
 
 
 # --------------------------------------------------------------------------- #

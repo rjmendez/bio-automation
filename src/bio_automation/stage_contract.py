@@ -472,10 +472,16 @@ def write_json_atomic(path: str | os.PathLike, obj: object) -> None:
 # no older than INAT_QUEUE_MAX_AGE_S.  The output is the day tree itself -- an
 # ``exif:`` role artifact (metadata carried inside the images, not a standalone
 # JSON/CSV file the generic validator could load), declared with the ``by_day``
-# invariant to record that the layout is day-sorted.  The exhaustive
-# postcondition (every file under a day folder, GPS never LOST relative to its
-# source, DateTimeOriginal present) runs inside inat_export's own verify pass,
-# because this generic validator cannot open JPEGs.
+# invariant to record that the layout is day-sorted.
+#
+# Note for a future reader: because the output path is the ``exif:`` sentinel,
+# ``_resolve`` returns an EMPTY path list, so the generic ``validate_outputs``
+# runs the declared ``by_day`` invariant over ZERO files -- the declaration is
+# documentary, it does not walk the tree.  The REAL exhaustive postcondition
+# (every written file under a ``/<YYYY-MM-DD>/`` day folder, GPS never LOST for a
+# frame that had or was filled with it, DateTimeOriginal present, the JPEG still
+# decodes) runs in ``inat_export._verify`` over every written file, because this
+# generic validator cannot open JPEGs.
 INAT_QUEUE_MAX_AGE_S = 30 * 86400.0
 
 INAT_EXPORT_BYDAY = StageContract(
