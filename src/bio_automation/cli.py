@@ -295,6 +295,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_qinat.add_argument("--full", action="store_true", help="refetch every observation instead of the new and changed ones")
     p_qinat.add_argument("--dry-run", action="store_true", help="build and report everything, send nothing to Qdrant")
 
+    p_snapshot = sub.add_parser(
+        "inat-snapshot",
+        help="Write the owner's iNat observation snapshot (settings.INAT_SNAPSHOT) from the local iNat cache, fetching nothing, so the themed "
+             "drafter can use the best iNat photo of an observation that has no gallery file (the lower_quality_photos rule).")
+    p_snapshot.add_argument("--cache", default=str(settings.QDRANT_INAT_FULL), help="the local iNat cache to read (inat_full.json)")
+    p_snapshot.add_argument("--out", default=str(settings.INAT_SNAPSHOT), help="where to write the snapshot")
+
     p_social_draft = sub.add_parser(
         "social-draft",
         help="Top up this month's unposted Bluesky drafts: observations with gallery photos in this month of any year, fetched live, "
@@ -1277,6 +1284,15 @@ def cmd_qdrant_sync(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_inat_snapshot(args: argparse.Namespace) -> int:
+    import json
+
+    from . import qdrant_inat
+    stats = qdrant_inat.write_snapshot(Path(args.cache), Path(args.out))
+    print(json.dumps(stats, indent=2, ensure_ascii=False))
+    return 0
+
+
 def cmd_qdrant_inat_sync(args: argparse.Namespace) -> int:
     import json
     import os
@@ -1337,7 +1353,7 @@ def _recorded(name: str, fn):
     return run
 
 
-SOCIAL_COMMANDS = {"qdrant-inat-sync": _recorded("qdrant-inat-sync", cmd_qdrant_inat_sync), "qdrant-sync": _recorded("qdrant-sync", cmd_qdrant_sync), "darkroom-sync": cmd_darkroom_sync, "social-themes": cmd_social_themes, "social-rules": cmd_social_rules, "social-audit": cmd_social_audit, "social-index": cmd_social_index, "social-draft": cmd_social_draft, "social-list": cmd_social_list,
+SOCIAL_COMMANDS = {"qdrant-inat-sync": _recorded("qdrant-inat-sync", cmd_qdrant_inat_sync), "qdrant-sync": _recorded("qdrant-sync", cmd_qdrant_sync), "inat-snapshot": cmd_inat_snapshot, "darkroom-sync": cmd_darkroom_sync, "social-themes": cmd_social_themes, "social-rules": cmd_social_rules, "social-audit": cmd_social_audit, "social-index": cmd_social_index, "social-draft": cmd_social_draft, "social-list": cmd_social_list,
                    "social-approve": cmd_social_approve, "social-reject": cmd_social_reject, "social-resolve": cmd_social_resolve,
                    "social-post": cmd_social_post, "social-login": cmd_social_login, "social-whoami": cmd_social_whoami,
                    "social-metadata": cmd_social_metadata, "social-style": cmd_social_style,
@@ -1481,7 +1497,7 @@ def main() -> int:
         from . import social_live_audit
 
         return social_live_audit.cmd_social_audit_live(args)
-    if args.command in ext_commands or args.command.startswith("social-") or args.command in ("darkroom-sync", "qdrant-sync", "qdrant-inat-sync"):
+    if args.command in ext_commands or args.command.startswith("social-") or args.command in ("darkroom-sync", "qdrant-sync", "qdrant-inat-sync", "inat-snapshot"):
         from .darkroom import DarkroomError
         from .qdrant_obs import QdrantError
         from .social import SocialError, VisionError

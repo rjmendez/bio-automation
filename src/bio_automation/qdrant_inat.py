@@ -110,6 +110,37 @@ class InatCache:
         os.replace(tmp, self.path)
 
 
+def write_snapshot(cache_file: Path, out: Path) -> dict:
+    """Write the owner's iNat observation snapshot (settings.INAT_SNAPSHOT) from the local iNat cache, fetching nothing:
+    {"login", "last_sync", "observations": [every cached observation, each photo given a `dims` {width, height} derived from its w/h]}.
+    This is the file social.inat_photo_candidates() and inat_stock.load_snapshot() read; with it the themed drafter can use the best iNat
+    photo of an observation the gallery does not have, instead of only gallery files. Returns a small summary."""
+    cache = InatCache(cache_file)
+    observations = []
+    for _, o in sorted(cache.obs.items()):
+        o = dict(o)
+        photos = []
+        for p in o.get("photos") or []:
+            p = dict(p)
+            if "dims" not in p and (p.get("w") or p.get("h")):
+                p["dims"] = {"width": p.get("w"), "height": p.get("h")}
+            photos.append(p)
+        o["photos"] = photos
+        observations.append(o)
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.name + ".tmp")
+    tmp.write_text(json.dumps({"login": cache.login, "last_sync": cache.last_sync, "observations": observations}, ensure_ascii=False),
+                   encoding="utf-8")
+    os.replace(tmp, out)
+
+    def edge(p: dict) -> int:
+        d = p.get("dims") or {}
+        return max(d.get("width") or 0, d.get("height") or 0)
+    usable = sum(1 for o in observations if any(p.get("license") and edge(p) >= 1000 for p in o["photos"]))
+    return {"observations": len(observations), "with_licensed_1000px_photo": usable, "out": str(out)}
+
+
 def _page(get: Callable[[str], dict], wait: Callable[[], None], login: str, *, id_above: int, updated_since: str | None = None,
           only_id: bool = False) -> dict:
     q = {"user_login": login, "per_page": PER_PAGE, "order_by": "id", "order": "asc", "id_above": id_above}
