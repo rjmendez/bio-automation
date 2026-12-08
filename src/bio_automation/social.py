@@ -408,6 +408,29 @@ def month_observations(index: dict, month: int) -> dict[int, list[str]]:
     return {o: sorted(v) for o, v in out.items()}
 
 
+def edited_first(rels: list[str]) -> list[str]:
+    """`rels` collapsed to ONE gallery file per camera frame, the owner's hand-edit winning over a plain twin, and the survivors ordered
+    edited-first (stable thereafter). Frames are grouped by a frame-identity key: stock_select.frame_stem with a trailing catalog id
+    stripped -- the LAST `_<digits>` group is dropped ONLY when the stem ends with TWO consecutive `_<digits>` groups (the frame number and
+    the catalog id render_name appends). A dated plain twin ('2025-06-02_DSC_3843_83') thus keys to '2025-06-02_DSC_3843', the same key as
+    its '-Enhanced-NR' edit (whose frame_stem already has no catalog id); without this strip they would land in different groups and both
+    reach a post. The path prefix is NOT part of the key (frame_stem reads only the filename), so a '_review/stock-enhanced/...-Enhanced-NR'
+    edit still unites with its dated '<year>/<year-month>/..._<id>' plain twin. Within a group a relpath whose filename carries the literal
+    stock_select.ENHANCED_SUFFIX ("-Enhanced-NR", the owner's Enhanced-NR render) is kept over one without it, so a raw frame and its edited
+    twin never both reach a post and the edit leads."""
+    from .stock_select import ENHANCED_SUFFIX, frame_stem
+
+    def key(rel: str) -> str:
+        return re.sub(r"(_\d+)(_\d+)$", r"\1", frame_stem(rel))
+
+    groups: dict[str, list[str]] = {}
+    for rel in sorted(rels):
+        groups.setdefault(key(rel), []).append(rel)
+    reps = [next((m for m in members if ENHANCED_SUFFIX in Path(m).name), members[0]) for members in groups.values()]
+    reps.sort(key=lambda r: ENHANCED_SUFFIX not in Path(r).name)     # stable: edited frames first, the frame-stem order kept within each class
+    return reps
+
+
 def order_candidates(cands: dict[int, list[str]], exclude: set[int], seed: str, *, rotate_years: bool = True,
                      years: dict[int, str] | None = None) -> list[int]:
     """Observations not in `exclude`, years taking turns (newest year first), shuffled within a year by `seed` -- the same seed gives the
@@ -1118,7 +1141,7 @@ def draft_month(index: dict, ledger: Ledger, *, today: dt.date, gallery_dir: Pat
         cands = {}
         for rel, obs in index["files"].items():
             cands.setdefault(int(obs), []).append(rel)
-    cands = {o: sorted(r) for o, r in cands.items()}
+    cands = {o: edited_first(r) for o, r in cands.items()}     # one file per frame, the owner's -Enhanced-NR edit kept and leading
     years: dict[int, str] = {}
     from_local = 0
     if rules.on("lower_quality_photos") and local:
@@ -1261,7 +1284,7 @@ def theme_candidates(index: dict, taxonomy: dict[int, dict], prints: dict[int, s
     rels_of: dict[int, list[str]] = {}
     for rel, obs in index["files"].items():
         rels_of.setdefault(int(obs), []).append(rel)
-    rels_of = {o: sorted(r) for o, r in rels_of.items()}
+    rels_of = {o: edited_first(r) for o, r in rels_of.items()}     # one file per frame, the owner's -Enhanced-NR edit kept and leading
     for o, v in (local or {}).items():
         rels_of.setdefault(o, [PHOTO_TOKEN + str(v["photo_id"])])
     return {o: {"entry": taxonomy[o], "print": prints.get(o)} for o in rels_of if o in taxonomy}, rels_of

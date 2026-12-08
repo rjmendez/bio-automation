@@ -787,15 +787,34 @@ class TestTagQueue:
         assert [i for i, r in by.items() if r["stock_candidate"]] == [1, 2, 4]
 
 
+class TestOwnerEdited:
+    """owner_edited is the publish-time provenance signal: the literal -Enhanced-NR marker in the source or render name."""
+
+    def test_the_enhanced_nr_source_is_an_owner_edit(self):
+        assert stock_select.owner_edited("2025/2025-06-08/DSC_4296-Enhanced-NR (2025_06_12 13_01_33 UTC).dng") is True
+
+    def test_a_plain_raw_is_not_an_owner_edit(self):
+        # positive twin of the above: the same frame without the marker is not treated as an owner edit.
+        assert stock_select.owner_edited("2025/2025-06-08/DSC_4296 (2025_06_08 22_03_07 UTC).nef") is False
+
+    def test_the_marker_in_the_render_name_also_counts(self):
+        assert stock_select.owner_edited("2025/2025-06-08/DSC_4296.nef", "2025-06-08_DSC_4296-Enhanced-NR.jpg") is True
+
+    def test_a_plain_render_name_does_not_count(self):
+        # positive twin: a plain render name of a plain raw is not an owner edit.
+        assert stock_select.owner_edited("2025/2025-06-08/DSC_4296.nef", "2025-06-08_DSC_4296.jpg") is False
+
+
 LABEL_COLS = {"title": "Warty Harvestman Leiobunum verrucosum - Pennsylvania", "caption": "Warty Harvestman photographed at Pennsylvania, US.",
               "keywords": "|".join(f"kw{i}" for i in range(16)), "category": "Animals", "category_id": "1"}
 
 
 
 class TestPublish:
-    ROWS = [{"raw": "2026/d/DSC_1.NEF", "day": "2026-07-31", "stock_candidate": "True", **LABEL_COLS},
-            {"raw": "2026/d/DSC_2.NEF", "day": "2026-07-31", "stock_candidate": "False", **LABEL_COLS},
-            {"raw": "2026/d/DSC_3.NEF", "day": "2026-08-01", "stock_candidate": "True", **LABEL_COLS}]
+    # The owner's hand-edits (-Enhanced-NR) are what belongs in the dated gallery the poster reads; a plain Auto render is tested separately below.
+    ROWS = [{"raw": "2026/d/DSC_1-Enhanced-NR.dng", "id": "1", "day": "2026-07-31", "stock_candidate": "True", **LABEL_COLS},
+            {"raw": "2026/d/DSC_2-Enhanced-NR.dng", "id": "2", "day": "2026-07-31", "stock_candidate": "False", **LABEL_COLS},
+            {"raw": "2026/d/DSC_3-Enhanced-NR.dng", "id": "3", "day": "2026-08-01", "stock_candidate": "True", **LABEL_COLS}]
 
     @pytest.fixture(autouse=True)
     def floor_file(self, tmp_path, monkeypatch):
@@ -832,7 +851,7 @@ class TestPublish:
         return stock_select.publish_candidates(self.csv_file(tmp_path, rows), tmp_path / "raws", tmp_path / "render", tmp_path / "gallery", **kw)
 
     def test_render_name_carries_the_day(self):
-        assert stock_select.render_name(self.ROWS[0]) == "2026-07-31_DSC_1.jpg"
+        assert stock_select.render_name(self.ROWS[0]) == "2026-07-31_DSC_1_1.jpg"
 
     def test_lightroom_export_names_are_shortened_and_made_unique_with_the_frame_id(self):
         row = {"raw": "2025/2025-04-25/DSC_3770 (2025_06_03 19_23_22 UTC)-Enhanced-NR.dng", "day": "2025-04-25", "id": "14081"}
@@ -843,19 +862,20 @@ class TestPublish:
     def test_labelled_renders_are_embedded_linked_and_listed_in_the_adobe_csv(self, tmp_path):
         from bio_automation import inat_stock
 
-        src1 = self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1.jpg")
+        src1 = self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1_1.jpg")
         self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_2.jpg")                       # a render exists for the non-candidate: still not shipped
-        self.render(tmp_path, "2026-08-01", "2026-08-01_DSC_3.jpg")
+        self.render(tmp_path, "2026-08-01", "2026-08-01_DSC_3_3.jpg")
         out = self.publish(tmp_path)
-        assert out == {"candidates": 2, "plain_decoded": 0, "linked": 2, "missing": [], "failed": [], "refused": [], "skipped": [], "adobe_csv_rows": 2,
-                       "queued_reindex": False, "not_published_csv": str(tmp_path / "render" / "not_published" / "adobe_stock_metadata.csv")}
-        link = tmp_path / "gallery/2026/2026-07/2026-07-31_DSC_1.jpg"
+        assert out == {"candidates": 2, "plain_decoded": 0, "linked": 2, "missing": [], "failed": [], "refused": [], "skipped": [], "rerouted": [],
+                       "adobe_csv_rows": 2, "queued_reindex": False,
+                       "not_published_csv": str(tmp_path / "render" / "not_published" / "adobe_stock_metadata.csv")}
+        link = tmp_path / "gallery/2026/2026-07/2026-07-31_DSC_1_1.jpg"
         assert os.path.samefile(src1, link)
         assert inat_stock.read_label(link) == {"title": LABEL_COLS["title"], "caption": LABEL_COLS["caption"], "keywords": LABEL_COLS["keywords"].split("|")}
         assert not (tmp_path / "gallery/2026/2026-07/2026-07-31_DSC_2.jpg").exists()
         assert inat_stock.read_label(tmp_path / "render/2026/2026-07-31/2026-07-31_DSC_2.jpg")["title"] == ""        # untouched, not a candidate
         rows = list(csv.DictReader(open(tmp_path / "render" / "adobe_stock_metadata.csv", newline="", encoding="utf-8-sig")))
-        assert [(r["Filename"], r["Category"], r["Releases"]) for r in rows] == [("2026-07-31_DSC_1.jpg", "1", ""), ("2026-08-01_DSC_3.jpg", "1", "")]
+        assert [(r["Filename"], r["Category"], r["Releases"]) for r in rows] == [("2026-07-31_DSC_1_1.jpg", "1", ""), ("2026-08-01_DSC_3_3.jpg", "1", "")]
         assert rows[0]["Keywords"] == ",".join(f"kw{i}" for i in range(16))
 
     def test_a_label_that_does_not_read_back_is_failed_and_never_linked(self, tmp_path, monkeypatch):
@@ -863,10 +883,10 @@ class TestPublish:
 
         embedded = []
         monkeypatch.setattr(inat_stock, "embed_label", lambda jpeg, label: embedded.append(jpeg.name))      # the write silently does nothing
-        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1.jpg")
+        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1_1.jpg")
         out = self.publish(tmp_path, [self.ROWS[0]])
-        assert embedded == ["2026-07-31_DSC_1.jpg"]
-        assert out["failed"] == [{"raw": "2026/d/DSC_1.NEF", "error": "embedded metadata does not read back as written"}]
+        assert embedded == ["2026-07-31_DSC_1_1.jpg"]
+        assert out["failed"] == [{"raw": "2026/d/DSC_1-Enhanced-NR.dng", "error": "embedded metadata does not read back as written"}]
         assert out["linked"] == 0 and out["adobe_csv_rows"] == 0 and not (tmp_path / "gallery").exists()
 
     def test_a_successful_publish_enqueues_one_reindex_message_naming_every_touched_folder(self, tmp_path):
@@ -877,15 +897,15 @@ class TestPublish:
             def publish(self, topic, payload):
                 self.calls.append((topic, payload))
 
-        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1.jpg")
-        self.render(tmp_path, "2026-08-01", "2026-08-01_DSC_3.jpg")
+        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1_1.jpg")
+        self.render(tmp_path, "2026-08-01", "2026-08-01_DSC_3_3.jpg")
         q = FakeQueue()
         out = self.publish(tmp_path, queue=q)
         assert out["queued_reindex"] is True
         assert q.calls == [("gallery.reindex", {"gallery_dir": str(tmp_path / "gallery"), "folders": ["2026/2026-07", "2026/2026-08"]})]
 
     def test_no_queue_given_is_the_old_behavior_exactly(self, tmp_path):
-        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1.jpg")
+        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1_1.jpg")
         out = self.publish(tmp_path, [self.ROWS[0]])
         assert out["queued_reindex"] is False
 
@@ -903,19 +923,19 @@ class TestPublish:
         assert q.calls == []
 
     def test_rerun_keeps_one_link_per_file_and_refreshes_a_stale_one(self, tmp_path):
-        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1.jpg")
+        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1_1.jpg")
         self.publish(tmp_path, [self.ROWS[0]])
         again = self.publish(tmp_path, [self.ROWS[0]])
         assert again["failed"] == [] and again["adobe_csv_rows"] == 1
-        link = tmp_path / "gallery/2026/2026-07/2026-07-31_DSC_1.jpg"
-        assert os.path.samefile(tmp_path / "render/2026/2026-07-31/2026-07-31_DSC_1.jpg", link)       # re-embedding replaced the inode; the link followed
+        link = tmp_path / "gallery/2026/2026-07/2026-07-31_DSC_1_1.jpg"
+        assert os.path.samefile(tmp_path / "render/2026/2026-07-31/2026-07-31_DSC_1_1.jpg", link)       # re-embedding replaced the inode; the link followed
 
     def test_a_candidate_without_a_label_is_failed_and_never_linked(self, tmp_path):
-        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1.jpg")
-        bare = {"raw": "2026/d/DSC_1.NEF", "day": "2026-07-31", "stock_candidate": "True"}
+        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1_1.jpg")
+        bare = {"raw": "2026/d/DSC_1-Enhanced-NR.dng", "id": "1", "day": "2026-07-31", "stock_candidate": "True"}
         out = self.publish(tmp_path, [bare])
         assert out["linked"] == 0 and out["adobe_csv_rows"] == 0
-        assert out["failed"] == [{"raw": "2026/d/DSC_1.NEF", "error": "no title; 0 keywords (need at least 15); no caption; no Adobe category number for ''"}]
+        assert out["failed"] == [{"raw": "2026/d/DSC_1-Enhanced-NR.dng", "error": "no title; 0 keywords (need at least 15); no caption; no Adobe category number for ''"}]
         assert not (tmp_path / "gallery").exists() and not (tmp_path / "render" / "adobe_stock_metadata.csv").exists()
 
     def test_a_candidate_without_a_retouched_render_is_missing_and_never_decoded_plain(self, tmp_path, monkeypatch):
@@ -923,9 +943,9 @@ class TestPublish:
 
         decoded = []
         monkeypatch.setattr(render, "export_stock_jpeg", lambda raw, dest: decoded.append(raw))
-        self.render(tmp_path, "2026-08-01", "2026-08-01_DSC_3.jpg")
+        self.render(tmp_path, "2026-08-01", "2026-08-01_DSC_3_3.jpg")
         out = self.publish(tmp_path)
-        assert out["missing"] == ["2026/d/DSC_1.NEF"] and out["linked"] == 1
+        assert out["missing"] == ["2026/d/DSC_1-Enhanced-NR.dng"] and out["linked"] == 1
         assert decoded == []
         assert not (tmp_path / "gallery/2026/2026-07").exists()
 
@@ -942,26 +962,26 @@ class TestPublish:
 
         monkeypatch.setattr(render, "export_stock_jpeg", fake)
         out = self.publish(tmp_path, [self.ROWS[0]], plain_decode=True)
-        assert decoded == ["DSC_1.NEF"]
+        assert decoded == ["DSC_1-Enhanced-NR.dng"]
         assert (out["plain_decoded"], out["linked"], out["missing"]) == (1, 1, [])
-        assert Image.open(tmp_path / "gallery/2026/2026-07/2026-07-31_DSC_1.jpg").size == (2000, 2000)
+        assert Image.open(tmp_path / "gallery/2026/2026-07/2026-07-31_DSC_1_1.jpg").size == (2000, 2000)
 
     def test_renders_that_break_the_stock_standard_are_failed_not_linked(self, tmp_path):
-        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1.jpg", size=(100, 100))                 # under 4 MP
-        self.render(tmp_path, "2026-08-01", "2026-08-01_DSC_3.jpg", gps=True)                        # carries a GPS block
+        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1_1.jpg", size=(100, 100))                 # under 4 MP
+        self.render(tmp_path, "2026-08-01", "2026-08-01_DSC_3_3.jpg", gps=True)                        # carries a GPS block
         out = self.publish(tmp_path)
         assert out["linked"] == 0
         assert out["failed"] == [
-            {"raw": "2026/d/DSC_1.NEF", "error": "100x100 = 0.01 MP is below the 4 MP minimum"},
-            {"raw": "2026/d/DSC_3.NEF", "error": "contains a GPS block (Stock files must not carry coordinates)"}]
+            {"raw": "2026/d/DSC_1-Enhanced-NR.dng", "error": "100x100 = 0.01 MP is below the 4 MP minimum"},
+            {"raw": "2026/d/DSC_3-Enhanced-NR.dng", "error": "contains a GPS block (Stock files must not carry coordinates)"}]
         assert not (tmp_path / "gallery").exists()
 
     def test_dark_render_is_failed_and_one_just_bright_enough_is_linked(self, tmp_path):
-        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1.jpg", color=(10, 10, 10))              # median luma 10 < 35
-        self.render(tmp_path, "2026-08-01", "2026-08-01_DSC_3.jpg", color=(36, 36, 36))              # median luma 36 >= 35
+        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1_1.jpg", color=(10, 10, 10))              # median luma 10 < 35
+        self.render(tmp_path, "2026-08-01", "2026-08-01_DSC_3_3.jpg", color=(36, 36, 36))              # median luma 36 >= 35
         out = self.publish(tmp_path)
-        assert out["failed"] == [{"raw": "2026/d/DSC_1.NEF", "error": "under-exposed: median luma 10.0 < floor 35.0"}]
-        assert out["linked"] == 1 and (tmp_path / "gallery/2026/2026-08/2026-08-01_DSC_3.jpg").is_file()
+        assert out["failed"] == [{"raw": "2026/d/DSC_1-Enhanced-NR.dng", "error": "under-exposed: median luma 10.0 < floor 35.0"}]
+        assert out["linked"] == 1 and (tmp_path / "gallery/2026/2026-08/2026-08-01_DSC_3_3.jpg").is_file()
 
     def test_floor_without_luma_or_clip_is_refused(self, tmp_path):
         write_json(tmp_path / "pubfloor.json", {k: v for k, v in FLOOR.items() if k not in ("luma_p10", "clip_p95")})
@@ -969,9 +989,9 @@ class TestPublish:
             self.publish(tmp_path)
 
     def test_low_quality_render_is_failed(self, tmp_path):
-        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1.jpg", quality=80)
+        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1_1.jpg", quality=80)
         out = self.publish(tmp_path, [self.ROWS[0]])
-        assert out["failed"] == [{"raw": "2026/d/DSC_1.NEF", "error": "JPEG quality below 95 (quantisation table coarser than q95)"}]
+        assert out["failed"] == [{"raw": "2026/d/DSC_1-Enhanced-NR.dng", "error": "JPEG quality below 95 (quantisation table coarser than q95)"}]
 
     # ---- a gallery file from another source is never replaced or duplicated
     def foreign(self, tmp_path, rel, data=b"another pipeline's render"):
@@ -985,64 +1005,64 @@ class TestPublish:
             return [(r["raw"], r["name"], r["status"], r["reason"]) for r in csv.DictReader(f)]
 
     def test_a_different_file_under_the_same_gallery_name_is_refused_and_left_alone(self, tmp_path):
-        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1.jpg")
-        theirs = self.foreign(tmp_path, "gallery/2026/2026-07/2026-07-31_DSC_1.jpg")
+        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1_1.jpg")
+        theirs = self.foreign(tmp_path, "gallery/2026/2026-07/2026-07-31_DSC_1_1.jpg")
         out = self.publish(tmp_path, [self.ROWS[0]])
         assert theirs.read_bytes() == b"another pipeline's render"              # not unlinked, not replaced
         assert (out["linked"], out["adobe_csv_rows"], out["failed"]) == (0, 0, [])
         [refusal] = out["refused"]
-        assert refusal["raw"] == "2026/d/DSC_1.NEF"
+        assert refusal["raw"] == "2026/d/DSC_1-Enhanced-NR.dng"
         assert refusal["error"].startswith(f"the gallery already holds a different file under this name: {theirs} (25 B, modified ")
         assert refusal["error"].endswith(", 1 link); not replaced (delete it first if this render should replace it)")
-        assert self.not_published(tmp_path) == [("2026/d/DSC_1.NEF", "2026-07-31_DSC_1.jpg", "refused", refusal["error"])]
+        assert self.not_published(tmp_path) == [("2026/d/DSC_1-Enhanced-NR.dng", "2026-07-31_DSC_1_1.jpg", "refused", refusal["error"])]
         theirs.unlink()                                                          # positive twin: once it is gone, the render is linked
         again = self.publish(tmp_path, [self.ROWS[0]])
         assert (again["linked"], again["refused"]) == (1, [])
-        assert os.path.samefile(tmp_path / "render/2026/2026-07-31/2026-07-31_DSC_1.jpg", theirs)
+        assert os.path.samefile(tmp_path / "render/2026/2026-07-31/2026-07-31_DSC_1_1.jpg", theirs)
         assert self.not_published(tmp_path) == []
 
     def test_the_frame_already_in_this_gallery_under_another_name_is_refused(self, tmp_path):
-        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1.jpg")
+        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1_1.jpg")
         other = self.foreign(tmp_path, "gallery/2026/2026-07/2026-07-31_DSC_1_555.jpg")      # its Enhanced-NR render, published earlier
         out = self.publish(tmp_path, [self.ROWS[0]])
         assert out["linked"] == 0
         assert [e["error"].split(" (")[0] for e in out["refused"]] == [f"this frame is already published as {other}"]
-        assert not (tmp_path / "gallery/2026/2026-07/2026-07-31_DSC_1.jpg").exists()
+        assert not (tmp_path / "gallery/2026/2026-07/2026-07-31_DSC_1_1.jpg").exists()
 
     def test_a_different_frame_with_a_longer_counter_is_not_the_same_frame(self, tmp_path):
-        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1.jpg")
+        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1_1.jpg")
         self.foreign(tmp_path, "gallery/2026/2026-07/2026-07-31_DSC_10.jpg")
         self.foreign(tmp_path, "gallery/2026/2026-07/2026-07-31_DSC_1_x.jpg")
         out = self.publish(tmp_path, [self.ROWS[0]])
         assert (out["linked"], out["refused"]) == (1, [])
 
     def test_the_frame_already_in_another_gallery_is_refused(self, tmp_path):
-        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1.jpg")
-        self.render(tmp_path, "2026-08-01", "2026-08-01_DSC_3.jpg")
-        main = self.foreign(tmp_path, "main/2026/2026-07/2026-07-31_DSC_1.jpg")
+        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1_1.jpg")
+        self.render(tmp_path, "2026-08-01", "2026-08-01_DSC_3_3.jpg")
+        main = self.foreign(tmp_path, "main/2026/2026-07/2026-07-31_DSC_1_1.jpg")
         out = self.publish(tmp_path, other_galleries=[tmp_path / "main"])
-        assert [(e["raw"], e["error"].split(" (")[0]) for e in out["refused"]] == [("2026/d/DSC_1.NEF", f"this frame is already published as {main}")]
-        assert out["linked"] == 1 and (tmp_path / "gallery/2026/2026-08/2026-08-01_DSC_3.jpg").is_file()      # the other frame is linked
-        assert not (tmp_path / "gallery/2026/2026-07/2026-07-31_DSC_1.jpg").exists()
+        assert [(e["raw"], e["error"].split(" (")[0]) for e in out["refused"]] == [("2026/d/DSC_1-Enhanced-NR.dng", f"this frame is already published as {main}")]
+        assert out["linked"] == 1 and (tmp_path / "gallery/2026/2026-08/2026-08-01_DSC_3_3.jpg").is_file()      # the other frame is linked
+        assert not (tmp_path / "gallery/2026/2026-07/2026-07-31_DSC_1_1.jpg").exists()
 
     def test_the_other_galleries_default_to_the_main_and_results_galleries_from_settings(self, tmp_path):
-        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1.jpg")
-        main = self.foreign(tmp_path, "settings-main/2026/2026-07/2026-07-31_DSC_1.jpg")
+        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1_1.jpg")
+        main = self.foreign(tmp_path, "settings-main/2026/2026-07/2026-07-31_DSC_1_1.jpg")
         out = self.publish(tmp_path, [self.ROWS[0]])
         assert [e["error"].split(" (")[0] for e in out["refused"]] == [f"this frame is already published as {main}"]
 
     def test_publishing_into_the_main_gallery_itself_does_not_count_it_as_another(self, tmp_path):
         from bio_automation import settings
 
-        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1.jpg")
+        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1_1.jpg")
         out = stock_select.publish_candidates(self.csv_file(tmp_path, [self.ROWS[0]]), tmp_path / "raws", tmp_path / "render",
                                               settings.GALLERY_DIR)
         assert (out["linked"], out["refused"]) == (1, [])
         out2 = stock_select.publish_candidates(self.csv_file(tmp_path, [self.ROWS[0]]), tmp_path / "raws", tmp_path / "render",
                                                settings.GALLERY_DIR)
         assert (out2["linked"], out2["refused"], out2["adobe_csv_rows"]) == (1, [], 1)        # its own link, refreshed (re-embedding)
-        assert os.path.samefile(tmp_path / "render/2026/2026-07-31/2026-07-31_DSC_1.jpg",
-                                settings.GALLERY_DIR / "2026" / "2026-07" / "2026-07-31_DSC_1.jpg")
+        assert os.path.samefile(tmp_path / "render/2026/2026-07-31/2026-07-31_DSC_1_1.jpg",
+                                settings.GALLERY_DIR / "2026" / "2026-07" / "2026-07-31_DSC_1_1.jpg")
 
     # ---- a NEF and its Enhanced-NR DNG in one csv are published once
     def test_a_nef_and_enhanced_nr_pair_is_published_once_as_the_enhanced_nr(self, tmp_path):
@@ -1058,30 +1078,53 @@ class TestPublish:
         assert self.not_published(tmp_path) == [(nef["raw"], "2025-06-08_DSC_4296_630.jpg", "skipped", out["skipped"][0]["error"])]
 
     def test_two_different_frames_of_one_observation_are_both_published(self, tmp_path):
-        a = {"id": "630", "obs_id": "9", "sharp": "1", "raw": "2025/2025-06-08/DSC_4296.nef", "day": "2025-06-08", "stock_candidate": "True",
-             **LABEL_COLS}
-        b = {**a, "id": "631", "raw": "2025/2025-06-08/DSC_4297.nef"}
-        self.render(tmp_path, "2025-06-08", "2025-06-08_DSC_4296.jpg")
-        self.render(tmp_path, "2025-06-08", "2025-06-08_DSC_4297.jpg")
+        a = {"id": "630", "obs_id": "9", "sharp": "1", "raw": "2025/2025-06-08/DSC_4296-Enhanced-NR.dng", "day": "2025-06-08",
+             "stock_candidate": "True", **LABEL_COLS}
+        b = {**a, "id": "631", "raw": "2025/2025-06-08/DSC_4297-Enhanced-NR.dng"}
+        self.render(tmp_path, "2025-06-08", "2025-06-08_DSC_4296_630.jpg")
+        self.render(tmp_path, "2025-06-08", "2025-06-08_DSC_4297_631.jpg")
         out = self.publish(tmp_path, [a, b])
         assert (out["linked"], out["skipped"], out["refused"]) == (2, [], [])
 
+    # ---- owner-edit provenance gate: only hand-edited (-Enhanced-NR) renders enter the dated gallery the poster reads
+    def test_an_auto_render_is_rerouted_to_review_not_the_dated_tree(self, tmp_path):
+        auto = {"id": "700", "obs_id": "9", "sharp": "1", "raw": "2025/2025-06-08/DSC_8000.nef", "day": "2025-06-08",
+                "stock_candidate": "True", **LABEL_COLS}
+        self.render(tmp_path, "2025-06-08", "2025-06-08_DSC_8000.jpg")
+        out = self.publish(tmp_path, [auto])
+        review = tmp_path / "gallery" / "_review" / "auto" / "2025" / "2025-06-08_DSC_8000.jpg"
+        assert (out["linked"], out["adobe_csv_rows"], out["failed"], out["refused"]) == (0, 0, [], [])
+        assert out["rerouted"] == [{"raw": "2025/2025-06-08/DSC_8000.nef", "link": str(review)}]
+        assert review.is_file() and not (tmp_path / "gallery" / "2025" / "2025-06").exists()      # held for review, absent from the dated tree
+        assert self.not_published(tmp_path) == [("2025/2025-06-08/DSC_8000.nef", "2025-06-08_DSC_8000.jpg", "auto",
+                                                 "no owner-edit marker (-Enhanced-NR); routed to _review/auto for review, kept out of the dated gallery")]
+
+    def test_an_edited_render_is_linked_to_the_dated_tree(self, tmp_path):
+        # positive twin of the reroute test: the same frame hand-edited (-Enhanced-NR) is linked into the dated gallery, not rerouted.
+        edited = {"id": "701", "obs_id": "9", "sharp": "1", "raw": "2025/2025-06-08/DSC_8000-Enhanced-NR.dng", "day": "2025-06-08",
+                  "stock_candidate": "True", **LABEL_COLS}
+        src = self.render(tmp_path, "2025-06-08", "2025-06-08_DSC_8000_701.jpg")
+        out = self.publish(tmp_path, [edited])
+        link = tmp_path / "gallery" / "2025" / "2025-06" / "2025-06-08_DSC_8000_701.jpg"
+        assert (out["linked"], out["adobe_csv_rows"], out["rerouted"], out["failed"]) == (1, 1, [], [])
+        assert os.path.samefile(src, link) and not (tmp_path / "gallery" / "_review").exists()
+
     # ---- every candidate that is not published is a record, not only a log line
     def test_failed_and_missing_candidates_are_written_with_their_reason(self, tmp_path):
-        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1.jpg", size=(840, 877))           # a 0.74 MP crop
+        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1_1.jpg", size=(840, 877))           # a 0.74 MP crop
         out = self.publish(tmp_path, adobe_csv=tmp_path / "adobe" / "2026-07-31.csv")
         assert out["not_published_csv"] == str(tmp_path / "adobe" / "not_published" / "2026-07-31.csv")
         with open(out["not_published_csv"], newline="", encoding="utf-8") as f:
             rows = [(r["raw"], r["name"], r["status"], r["reason"]) for r in csv.DictReader(f)]
-        assert rows == [("2026/d/DSC_1.NEF", "2026-07-31_DSC_1.jpg", "failed", "840x877 = 0.74 MP is below the 4 MP minimum"),
-                        ("2026/d/DSC_3.NEF", "2026-08-01_DSC_3.jpg", "missing",
-                         f"no retouched render at {tmp_path / 'render' / '2026' / '2026-08-01' / '2026-08-01_DSC_3.jpg'}")]
+        assert rows == [("2026/d/DSC_1-Enhanced-NR.dng", "2026-07-31_DSC_1_1.jpg", "failed", "840x877 = 0.74 MP is below the 4 MP minimum"),
+                        ("2026/d/DSC_3-Enhanced-NR.dng", "2026-08-01_DSC_3_3.jpg", "missing",
+                         f"no render at {tmp_path / 'render' / '2026' / '2026-08-01' / '2026-08-01_DSC_3_3.jpg'}")]
 
     # ---- one gallery tree whatever drive the render is on
     def test_a_render_on_the_gallery_drive_is_hardlinked(self, tmp_path):
-        src = self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1.jpg")
+        src = self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1_1.jpg")
         out = stock_select.publish_candidates(self.csv_file(tmp_path, [self.ROWS[0]]), tmp_path / "raws", tmp_path / "render", tmp_path / "gallery")
-        link = tmp_path / "gallery" / "2026" / "2026-07" / "2026-07-31_DSC_1.jpg"
+        link = tmp_path / "gallery" / "2026" / "2026-07" / "2026-07-31_DSC_1_1.jpg"
         assert (out["linked"], out["refused"], out["failed"]) == (1, [], [])
         assert not link.is_symlink() and os.stat(src).st_nlink == 2
 
@@ -1097,12 +1140,12 @@ class TestPublish:
     def test_a_symlinked_render_counts_as_its_own_link_on_republish(self, tmp_path, monkeypatch):
         monkeypatch.setattr(stock_select, "_same_drive", lambda a, b: False)
         monkeypatch.setattr(stock_select.link_into_gallery, "__defaults__", (stock_select._same_drive,))
-        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1.jpg")
+        self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1_1.jpg")
         args = (self.csv_file(tmp_path, [self.ROWS[0]]), tmp_path / "raws", tmp_path / "render", tmp_path / "gallery")
         assert stock_select.publish_candidates(*args)["linked"] == 1
         again = stock_select.publish_candidates(*args)
         assert (again["linked"], again["refused"]) == (0, [])
-        assert (tmp_path / "gallery" / "2026" / "2026-07" / "2026-07-31_DSC_1.jpg").is_symlink()
+        assert (tmp_path / "gallery" / "2026" / "2026-07" / "2026-07-31_DSC_1_1.jpg").is_symlink()
 
 
 class TestCli:
