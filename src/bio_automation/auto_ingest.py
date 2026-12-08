@@ -63,21 +63,33 @@ from PIL import Image
 from .models import Asset, Observation
 from .paths import make_observation_path, metadata_dir
 from .pipeline import (
-    copy_into_raw,
     discover_source_files,
     ensure_layout,
     load_observation,
     save_assets,
     save_observation,
     scan_assets,
+    verified_copy_into_raw,
 )
+from .stage_contract import image_has_gps, write_json_atomic
 
-# TIFF-based raw formats Pillow can open directly (see module docstring);
-# CR3 (ISO-BMFF, not TIFF) and other non-TIFF raw containers are out of
-# scope -- read_capture_info() will raise ExifReadError for one of those
-# rather than silently mis-reading it.
-RAW_EXTENSIONS = {".nef", ".cr2", ".arw", ".dng", ".orf", ".rw2", ".raf", ".pef", ".srw"}
+# TIFF-based raw formats Pillow can open directly (see module docstring).
+# CR3 is ISO-BMFF, not TIFF, so Pillow cannot read it; it is still a real raw a
+# camera card can hold, so it is recognized here (discovery/routing -- GAP 4)
+# and read best-effort via rawpy (see read_capture_info()); a CR3 that yields no
+# real capture date becomes a reported skip, never a volume abort and never a
+# guessed date.
+_RAWPY_ONLY_EXTENSIONS = {".cr3"}
+RAW_EXTENSIONS = {
+    ".nef", ".cr2", ".arw", ".dng", ".orf", ".rw2", ".raf", ".pef", ".srw",
+} | _RAWPY_ONLY_EXTENSIONS
 IMAGE_EXTENSIONS = RAW_EXTENSIONS | {".jpg", ".jpeg"}
+
+# Per-file GPS-presence record written by auto-ingest (GAP 3): a JSON object
+# mapping each raw's source/raw-relative path to a bool. Kept out of
+# assets.jsonl so it never touches the curation-sensitive asset rows, and
+# merged (never reset) on re-ingest.
+GPS_STATUS_FILENAME = "gps_status.json"
 
 # EXIF IFD0/EXIF-IFD tag ids (same numeric tags exif.py's own schema is
 # built from, just read via Pillow instead of exiftool here).
@@ -130,7 +142,16 @@ def read_capture_info(raw_path: Path) -> CaptureInfo:
     camera_model is None (not "", not a fabricated string) when tag 272 is
     absent or blank -- camera_model_slug() is what turns that into a stable
     folder-name fallback, kept as a separate, explicit step.
+
+    A CR3 (ISO-BMFF, not a TIFF -- Pillow cannot open it) is read best-effort
+    via rawpy instead (see _read_capture_info_cr3): its capture timestamp, if
+    rawpy yields a real one, and model=None (rawpy exposes no camera model).
+    A CR3 rawpy cannot decode, or that yields no real timestamp, raises
+    ExifReadError like any other unreadable file -- never a fabricated date.
     """
+    if raw_path.suffix.lower() in _RAWPY_ONLY_EXTENSIONS:
+        return _read_capture_info_cr3(raw_path)
+
     image = Image.open(raw_path)
     try:
         exif = image.getexif()
@@ -154,6 +175,38 @@ def read_capture_info(raw_path: Path) -> CaptureInfo:
     model = model.strip() if isinstance(model, str) and model.strip() else None
 
     return CaptureInfo(capture_date=parsed.date(), camera_model=model)
+
+
+def _read_capture_info_cr3(raw_path: Path) -> CaptureInfo:
+    """Best-effort capture-date read for a CR3 (GAP 4) via rawpy -- the newest
+    raw reader already a dependency here (used in preclean.py). rawpy exposes
+    ``RawPy.other.timestamp`` as a real ``datetime`` (confirmed live against a
+    committed NEF); it exposes no camera make/model, so camera_model is None
+    (unknown-camera folder, never fabricated).
+
+    Raises ExifReadError -- routing the file to the gap-1 skip list, never a
+    volume abort and never a guessed date -- when rawpy cannot decode the file
+    (LibRaw error) or returns no real timestamp (a missing timestamp surfaces
+    as the Unix epoch, which is not a real capture date). exiftool is not
+    installed in this environment; end-to-end CR3 decoding is validated against
+    a real device separately (see this module's task notes).
+    """
+    import rawpy
+
+    try:
+        with rawpy.imread(str(raw_path)) as raw:
+            timestamp = raw.other.timestamp
+    except (rawpy.LibRawError, OSError, ValueError) as exc:
+        raise ExifReadError(
+            f"{raw_path}: rawpy could not decode this CR3 ({exc}) -- cannot determine "
+            "its real capture date"
+        ) from exc
+
+    if not isinstance(timestamp, dt.datetime) or timestamp.year <= 1970:
+        raise ExifReadError(
+            f"{raw_path}: rawpy returned no real capture timestamp ({timestamp!r}) for this CR3"
+        )
+    return CaptureInfo(capture_date=timestamp.date(), camera_model=None)
 
 
 def camera_model_slug(camera_model: str | None) -> str:
@@ -202,6 +255,37 @@ def group_by_capture(raw_paths: list[Path]) -> dict[tuple[dt.date, str | None], 
         key = (info.capture_date, info.camera_model)
         groups.setdefault(key, []).append(raw_path)
     return groups
+
+
+def group_by_capture_tolerant(
+    raw_paths: list[Path],
+) -> tuple[dict[tuple[dt.date, str | None], list[Path]], list[dict[str, str]]]:
+    """Fault-tolerant variant of group_by_capture() used by
+    auto_ingest_volume() (GAP 1): one unreadable file never aborts the whole
+    card.
+
+    Every file read_capture_info() CAN read is grouped by its real
+    (capture date, camera model) exactly as group_by_capture() does; every file
+    it CANNOT (ExifReadError -- a stripped/absent date, or a CR3 rawpy cannot
+    decode) is collected into the returned skipped list as
+    {"path": str(path), "reason": <ExifReadError message>} instead of
+    propagating. Order is preserved in both the groups (first-seen key order,
+    given order within a group) and the skipped list (given order). No date is
+    ever fabricated to avoid a skip -- the only reason a file skips is a real
+    read failure. group_by_capture() itself (the strict, eager version) is left
+    unchanged for callers that want a hard failure.
+    """
+    groups: dict[tuple[dt.date, str | None], list[Path]] = {}
+    skipped: list[dict[str, str]] = []
+    for raw_path in raw_paths:
+        try:
+            info = read_capture_info(raw_path)
+        except ExifReadError as exc:
+            skipped.append({"path": str(raw_path), "reason": str(exc)})
+            continue
+        key = (info.capture_date, info.camera_model)
+        groups.setdefault(key, []).append(raw_path)
+    return groups, skipped
 
 
 def upsert_assets(folder: Path, candidates: list[Asset]) -> dict[str, list[str]]:
@@ -276,15 +360,64 @@ def upsert_observation(folder: Path, proposed: Observation) -> Observation:
     return merged
 
 
+def record_gps_status(folder: Path, copied: list[Path]) -> dict[str, bool]:
+    """Record, per raw file, whether it carries GPS EXIF (GAP 3), persisted to
+    metadata/gps_status.json as {source/raw-relative path: bool}.
+
+    Detection is stage_contract.image_has_gps (the single shared GPS detector
+    -- GPS IFD 0x8825 with GPSLatitude(2) and GPSLongitude(4), via Pillow), so
+    "carries GPS" means exactly what the downstream export's gps_present
+    invariant means. A file whose bytes Pillow cannot open at all (e.g. a CR3)
+    is recorded False -- GPS was not detected -- never fabricated True.
+
+    Merge-safe like upsert_assets()/upsert_observation(): an entry already in
+    gps_status.json is left exactly as found (re-ingest never resets it); only
+    newly-seen files are detected and added, and the file is rewritten
+    (atomically, via stage_contract.write_json_atomic) only when something new
+    was added. Returns the status map restricted to *copied* (for this group's
+    report counts).
+    """
+    status_path = metadata_dir(folder) / GPS_STATUS_FILENAME
+    existing: dict[str, bool] = {}
+    if status_path.exists():
+        import json
+
+        existing = json.loads(status_path.read_text(encoding="utf-8"))
+
+    added = False
+    for path in copied:
+        rel = str(path.relative_to(folder)).replace("\\", "/")
+        if rel in existing:
+            continue  # never reset an already-recorded flag
+        try:
+            has_gps = image_has_gps(path)
+        except Exception:
+            has_gps = False  # unreadable here (e.g. CR3) -> GPS not detected, never fabricated
+        existing[rel] = has_gps
+        added = True
+
+    if added:
+        write_json_atomic(status_path, existing)
+
+    return {
+        str(path.relative_to(folder)).replace("\\", "/"): existing[
+            str(path.relative_to(folder)).replace("\\", "/")
+        ]
+        for path in copied
+    }
+
+
 def ingest_capture_group(base_dir: Path, capture_date: dt.date, camera_model: str | None,
                           raw_paths: list[Path]) -> dict:
     """Ingest one (capture_date, camera_model) group's *raw_paths* into its
-    own observation folder under *base_dir*: ensure_layout + copy_into_raw
-    (per file, reusing pipeline's own single-source copy function -- see
-    auto_ingest_volume()) + upsert_observation + upsert_assets.
+    own observation folder under *base_dir*: ensure_layout +
+    verified_copy_into_raw (per file, reusing pipeline's own integrity-checked
+    single-source copy -- see auto_ingest_volume()) + record_gps_status +
+    upsert_observation + upsert_assets.
 
     Returns {"folder": str, "obsdate": str, "camera_model": str | None,
-    "folder_is_new": bool, "new_files": [str, ...], "already_present": [str, ...]}.
+    "folder_is_new": bool, "new_files": [str, ...], "already_present": [str, ...],
+    "with_gps": int, "no_gps": int}.
     """
     obsdate = capture_date.isoformat()
     slug = camera_model_slug(camera_model)
@@ -295,7 +428,9 @@ def ingest_capture_group(base_dir: Path, capture_date: dt.date, camera_model: st
 
     copied: list[Path] = []
     for raw_path in raw_paths:
-        copied.extend(copy_into_raw(observation_dir, raw_path))
+        copied.extend(verified_copy_into_raw(observation_dir, raw_path))
+
+    gps_status = record_gps_status(observation_dir, copied)
 
     upsert_observation(
         observation_dir,
@@ -316,6 +451,8 @@ def ingest_capture_group(base_dir: Path, capture_date: dt.date, camera_model: st
     ]
     asset_result = upsert_assets(observation_dir, candidates)
 
+    with_gps = sum(1 for present in gps_status.values() if present)
+
     return {
         "folder": str(observation_dir),
         "obsdate": obsdate,
@@ -323,6 +460,8 @@ def ingest_capture_group(base_dir: Path, capture_date: dt.date, camera_model: st
         "folder_is_new": folder_is_new,
         "new_files": asset_result["added"],
         "already_present": asset_result["skipped"],
+        "with_gps": with_gps,
+        "no_gps": len(gps_status) - with_gps,
     }
 
 
@@ -337,11 +476,18 @@ def auto_ingest_volume(volume_path: Path, base_dir: Path) -> dict:
     is_camera_volume() -- refuses to treat an unrelated drive as a photo
     source rather than silently doing nothing or creating empty folders.
 
+    One unreadable file never aborts the whole card (GAP 1): files whose real
+    EXIF capture date cannot be read are collected into "skipped" and reported,
+    while every readable file is still ingested.
+
     Returns {"volume": str, "base_dir": str,
     "groups": [ingest_capture_group()'s dict, ...] (one per group, sorted by
     (obsdate, camera_model) for a stable report order),
+    "skipped": [{"path": str, "reason": str}, ...] (files that could not be
+    read, in discovery order),
     "observation_folders_created": int, "observation_folders_updated": int,
-    "files_ingested": int, "files_already_present": int}.
+    "files_ingested": int, "files_already_present": int, "files_skipped": int,
+    "files_with_gps": int, "files_no_gps": int}.
     """
     volume_path = Path(volume_path)
     base_dir = Path(base_dir)
@@ -357,7 +503,7 @@ def auto_ingest_volume(volume_path: Path, base_dir: Path) -> dict:
         if path.suffix.lower() in RAW_EXTENSIONS
     ]
 
-    groups = group_by_capture(raw_paths)
+    groups, skipped = group_by_capture_tolerant(raw_paths)
 
     group_results = [
         ingest_capture_group(base_dir, capture_date, camera_model, paths)
@@ -370,8 +516,12 @@ def auto_ingest_volume(volume_path: Path, base_dir: Path) -> dict:
         "volume": str(volume_path),
         "base_dir": str(base_dir),
         "groups": group_results,
+        "skipped": skipped,
         "observation_folders_created": sum(1 for g in group_results if g["folder_is_new"]),
         "observation_folders_updated": sum(1 for g in group_results if not g["folder_is_new"]),
         "files_ingested": sum(len(g["new_files"]) for g in group_results),
         "files_already_present": sum(len(g["already_present"]) for g in group_results),
+        "files_skipped": len(skipped),
+        "files_with_gps": sum(g["with_gps"] for g in group_results),
+        "files_no_gps": sum(g["no_gps"] for g in group_results),
     }
