@@ -551,12 +551,20 @@ def cmd_auto_ingest(args: argparse.Namespace) -> int:
     except NotACameraVolumeError as exc:
         raise SystemExit(str(exc))
     for group in result["groups"]:
-        print(group["folder"])
+        print(
+            f"{group['folder']} "
+            f"(+{len(group['new_files'])} new, {len(group['already_present'])} present, "
+            f"GPS {group['with_gps']}/{group['with_gps'] + group['no_gps']})"
+        )
+    for skip in result["skipped"]:
+        print(f"SKIPPED {skip['path']}: {skip['reason']}")
     print(
         f"{result['observation_folders_created']} observation folder(s) created, "
         f"{result['observation_folders_updated']} updated, "
         f"{result['files_ingested']} new file(s) ingested, "
-        f"{result['files_already_present']} already present (skipped)"
+        f"{result['files_already_present']} already present (skipped), "
+        f"{result['files_skipped']} unreadable (skipped), "
+        f"{result['files_with_gps']} with GPS, {result['files_no_gps']} without"
     )
     return 0
 
