@@ -786,8 +786,8 @@ def describe(image: Path, context: dict, *, model: str, api: Callable = _ollama)
     messages = [{"role": "user", "content": alt_text_prompt(context), "images": [base64.b64encode(buf.getvalue()).decode()]}]
 
     def ask() -> str:
-        r = api("/api/chat", {"model": model, "stream": False, "think": False, "keep_alive": "10m", "options": {"temperature": 0},
-                              "messages": messages})
+        r = api("/api/chat", {"model": model, "stream": False, "think": False, "keep_alive": "10m",
+                              "options": {"temperature": 0, "num_ctx": settings.VISION_NUM_CTX}, "messages": messages})
         _require_gpu(model, api)
         return r.get("message", {}).get("content") or ""
 

@@ -211,6 +211,10 @@ BSKY_AUDIT_APPVIEW = env("BIO_BSKY_AUDIT_APPVIEW", "https://api.bsky.app")      
 PLC_URL = env("BIO_PLC_URL", "https://plc.directory")
 MODEL_POOL_FILE = env_path("BIO_MODEL_POOL", HOME / ".loci" / "backends.toml")
 VISION_IMAGE_EDGE = int(env("BIO_VISION_IMAGE_EDGE", 1024))       # long edge of the copy the vision model sees
+VISION_NUM_CTX = int(env("BIO_VISION_NUM_CTX", 4096))             # context the vision model is asked to allocate: bounds its KV cache so the
+# model loads beside a resident text model instead of stalling. Left unset, Ollama reserves the model's full context (32k) x OLLAMA_NUM_PARALLEL,
+# which does not fit on the GPU next to the pinned gen model, so the load hangs to the request timeout. One image + a short alt-text prompt and
+# answer need far less; 4096 is ample.
 
 # --- disk guard (disk_guard.py): workers PAUSE (poll, audit, resume) instead of failing mid-write when a drive drops under its floor
 DISK_GUARD_SYSTEM_MIN_GB = env_float("BIO_DISK_GUARD_SYSTEM_MIN_GB", 15)    # the system drive (C:)
