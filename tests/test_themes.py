@@ -11,10 +11,10 @@ from bio_automation import themes
 from bio_automation.themes import Theme, ThemeError
 
 
-def entry(species="Amanita muscaria", *, kingdom="Fungi", order="Agaricales", klass=None, phylum=None, rank="species", grade="research",
-          iconic="Fungi", common=None, genus=None):
+def entry(species="Amanita muscaria", *, kingdom="Fungi", order="Agaricales", klass=None, phylum=None, family=None, rank="species",
+          grade="research", iconic="Fungi", common=None, genus=None):
     lineage = [{"rank": "kingdom", "name": kingdom, "common_name": None}]
-    for r, n in (("phylum", phylum), ("class", klass), ("order", order)):
+    for r, n in (("phylum", phylum), ("class", klass), ("order", order), ("family", family)):
         if n:
             lineage.append({"rank": r, "name": n, "common_name": None})
     lineage.append({"rank": "genus", "name": genus or species.split()[0], "common_name": None})
@@ -106,11 +106,39 @@ class TestMatching:
         assert not themes.matches(self.theme({"kingdom": ["Fungi"]}), {"missing": True, "fetched": 1.0})
         assert not themes.matches(self.theme({"kingdom": ["Fungi"]}), {})
 
-    def test_the_default_calendar_has_one_enabled_theme_a_day_with_fungi_friday_on_friday(self):
-        days = [t.weekday for t in themes.DEFAULT_THEMES if t.enabled]
-        assert sorted(days) == [0, 1, 2, 3, 4, 5, 6]
-        friday = themes.theme_for(dt.date(2026, 10, 23), themes.DEFAULT_THEMES)
-        assert (friday.name, friday.tags[0], friday.weekday) == ("Fungi Friday", "FungiFriday", 4)
+    def test_the_default_calendar_carries_two_themes_on_mon_to_sat_and_one_on_sunday(self):
+        from collections import Counter
+        assert Counter(t.weekday for t in themes.DEFAULT_THEMES if t.enabled) == {0: 2, 1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 1}
+        fri = dt.date(2026, 10, 23)                                                  # a Friday: fungi + jumping spider share it
+        assert {t.key for t in themes.themes_for(fri, themes.DEFAULT_THEMES)} == {"fungi-friday", "jumping-spider-friday"}
+        assert themes.theme_for(fri, themes.DEFAULT_THEMES) is themes.themes_for(fri, themes.DEFAULT_THEMES)[0]
+
+    def test_themes_for_rotates_the_lead_theme_between_two_consecutive_weeks(self):
+        f1, f2 = dt.date(2026, 10, 23), dt.date(2026, 10, 30)                        # consecutive Fridays, different ISO weeks
+        assert f1.isocalendar()[1] != f2.isocalendar()[1]
+        lead1 = themes.theme_for(f1, themes.DEFAULT_THEMES).key
+        lead2 = themes.theme_for(f2, themes.DEFAULT_THEMES).key
+        assert lead1 != lead2 and {lead1, lead2} == {"fungi-friday", "jumping-spider-friday"}
+
+    def test_the_arthropod_themes_split_lepidoptera_and_arachnids_by_family(self):
+        by_key = {t.key: t for t in themes.DEFAULT_THEMES}
+        moth = entry("Hyalophora cecropia", kingdom="Animalia", klass="Insecta", order="Lepidoptera", family="Saturniidae", iconic="Insecta")
+        flutter = entry("Danaus plexippus", kingdom="Animalia", klass="Insecta", order="Lepidoptera", family="Nymphalidae", iconic="Insecta")
+        assert themes.matches(by_key["moth-monday"], moth) and not themes.matches(by_key["butterfly-thursday"], moth)
+        assert themes.matches(by_key["butterfly-thursday"], flutter) and not themes.matches(by_key["moth-monday"], flutter)
+        jumper = entry("Phidippus audax", kingdom="Animalia", klass="Arachnida", order="Araneae", family="Salticidae", iconic="Arachnida")
+        orb = entry("Araneus diadematus", kingdom="Animalia", klass="Arachnida", order="Araneae", family="Araneidae", iconic="Arachnida")
+        assert themes.matches(by_key["jumping-spider-friday"], jumper) and not themes.matches(by_key["spider-saturday"], jumper)
+        assert themes.matches(by_key["spider-saturday"], orb) and not themes.matches(by_key["jumping-spider-friday"], orb)
+
+    def test_beetle_and_bee_themes_match_their_subjects_and_reject_each_other(self):
+        by_key = {t.key: t for t in themes.DEFAULT_THEMES}
+        beetle = entry("Coccinella septempunctata", kingdom="Animalia", klass="Insecta", order="Coleoptera", family="Coccinellidae", iconic="Insecta")
+        bee = entry("Bombus impatiens", kingdom="Animalia", klass="Insecta", order="Hymenoptera", family="Apidae", iconic="Insecta")
+        hoverfly = entry("Eristalis tenax", kingdom="Animalia", klass="Insecta", order="Diptera", family="Syrphidae", iconic="Insecta")
+        assert themes.matches(by_key["beetle-tuesday"], beetle) and not themes.matches(by_key["bee-wednesday"], beetle)
+        assert themes.matches(by_key["bee-wednesday"], bee) and not themes.matches(by_key["beetle-tuesday"], bee)
+        assert themes.matches(by_key["bee-wednesday"], hoverfly)                     # hoverflies (Syrphidae) count as pollinators
 
     def test_each_kind_of_organism_belongs_to_exactly_the_theme_of_its_day(self):
         cases = {
@@ -128,9 +156,10 @@ class TestMatching:
     def test_mosses_are_texture_tuesday_and_not_wildflower_saturday_and_a_disabled_theme_has_no_day(self):
         moss = entry("Polytrichum commune", kingdom="Plantae", order="Polytrichales", klass="Polytrichopsida", phylum="Bryophyta", iconic="Plantae")
         assert [t.key for t in themes.DEFAULT_THEMES if themes.matches(t, moss)] == ["texture-tuesday"]
-        off = [t._replace(enabled=False) if t.key == "fungi-friday" else t for t in themes.DEFAULT_THEMES]
-        assert themes.theme_for(dt.date(2026, 10, 23), off) is None
-        assert themes.theme_for(dt.date(2026, 10, 24), off).key == "wildflower-saturday"
+        off = [t._replace(enabled=False) if t.key in ("fungi-friday", "jumping-spider-friday") else t for t in themes.DEFAULT_THEMES]
+        assert themes.theme_for(dt.date(2026, 10, 23), off) is None                  # both Friday themes disabled -> that weekday has none
+        sat = [t._replace(enabled=False) if t.key == "spider-saturday" else t for t in themes.DEFAULT_THEMES]
+        assert themes.theme_for(dt.date(2026, 10, 24), sat).key == "wildflower-saturday"   # one of Saturday's two off -> the other leads every week
 
 
 class TestThemeFile:
