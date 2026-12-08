@@ -963,7 +963,8 @@ def _draft_themes(index: dict, ledger, today, gallery_dir: Path, drafts_dir: Pat
     from .social import draft_themes
 
     return draft_themes(index, ledger, _taxonomy(index, local if rules.on("lower_quality_photos") else None), themes.load_themes(), today=today,
-                        days_ahead=settings.SOCIAL_THEME_DAYS_AHEAD, gallery_dir=gallery_dir, drafts_dir=drafts_dir, rules=rules, local=local, rejects=rejects)
+                        days_ahead=settings.SOCIAL_THEME_DAYS_AHEAD, gallery_dir=gallery_dir, drafts_dir=drafts_dir, rules=rules, local=local,
+                        rejects=rejects, per_day=settings.SOCIAL_THEMED_PER_DAY)
 
 
 def cmd_social_rules(args: argparse.Namespace) -> int:
