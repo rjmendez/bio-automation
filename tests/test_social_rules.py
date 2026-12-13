@@ -28,7 +28,7 @@ class TestRuleStates:
             "theme_species_first": {"on": True}, "lower_quality_photos": {"on": True, "value": 1000}, "prints_first": {"on": True}, "year_rotation": {"on": True}, "skip_casual": {"on": True},
             "strip_review_claim": {"on": True}, "alt_text_privacy": {"on": True}, "live_recheck": {"on": True}, "image_floor": {"on": True},
             "pause_switch": {"on": True}, "circuit_breaker": {"on": True, "value": 3}, "verify_posts": {"on": True}, "alerts": {"on": True},
-            "ledger_integrity": {"on": True}, "variety": {"on": True, "value": 3}, "seasonal_boost": {"on": False},
+            "ledger_integrity": {"on": True}, "variety": {"on": True, "value": 3}, "expected_likes": {"on": True, "value": 4}, "seasonal_boost": {"on": False},
             "photo_cache_cap": {"on": True, "value": 10}}
         assert [r.state(x.name).source for x in RULES] == ["default"] * len(RULES)
 
