@@ -72,6 +72,8 @@ STAGES = [
     {'name': 'gpx_index', 'desc': 'index the field phone GPX tracks (WSL ~/gpx) into one compact private file',
      'cmd': ['wsl.exe', '-e', 'python3', os.path.join(STAGES_DIR, 'gpx_index.py').replace('\\', '/').replace('C:', '/mnt/c')],
      'env': {}, 'needs': ['wsl'], 'long': False},
+    {'name': 'rover_track', 'desc': 'pull the GNSS rover track and stop positions from the pool into the data dir, one file pair per UTC day (private)',
+     **stage('rover_track.py'), 'needs': []},
     {'name': 'geotag_raws', 'desc': 'location for raws without GPS from the phone track (stability-gated; no coverage = left blank)',
      **stage('geotag_new_raws.py'), 'needs': []},
     {'name': 'inat_queue', 'desc': 'iNat upload queue: location tiers, proposed observations, 2048 px upload copies with GPS',

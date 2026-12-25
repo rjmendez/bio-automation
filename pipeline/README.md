@@ -19,6 +19,7 @@ python pipeline/run.py run [--stages a,b] [--force] [--dry-run]
 | `package_*` | copies of the existing exports with IPTC + XMP title/keywords, GPS removed, size limits enforced | pixels byte-identical (verified); oversize files resized into their own file |
 | `screen` | local vision model screens every copy for people, faces, text, brands, property + descriptive tags | model picked by capability, never by name; flagged files go to `_needs_review` |
 | `aggregate`, `review` | per-observation tags; the review page data | |
+| `rover_track` | the GNSS rover's track and stop positions from the pool, as `rover_track/<device>/YYYY-MM-DD.q.csv` and `.stops.csv` | read-only on the pool; private, stays in the data dir; nothing reads it yet (geotagging from it is not built) |
 
 ## What stays manual (the gates)
 
