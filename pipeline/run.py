@@ -81,6 +81,8 @@ STAGES = [
     {'name': 'inat_suggest', 'desc': 'advisory taxon suggestions per proposed observation, with measured accuracy bins',
      **stage('inat_suggest.py'), 'needs': [],
      'gate': 'INAT UPLOAD: review each proposed observation in inat_console.py, then upload via the web uploader or inat_post.py'},
+    {'name': 'rover_track', 'desc': 'pull the GNSS rover track and stop positions from the pool into the data dir, one file pair per UTC day (private; last, so a pool outage holds nothing up)',
+     **stage('rover_track.py'), 'needs': []},
 ]
 GATES = [
     ('release_review', 'Release review', 'Flagged photos (people, faces, text, brands, property). Only you can judge a release.'),
