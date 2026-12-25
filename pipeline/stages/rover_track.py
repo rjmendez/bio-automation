@@ -12,6 +12,9 @@ A day's points on disk are replaced only by an export with at least as many rows
 pool's own retention. Stops are derived from the points and a fuller export can hold FEWER, longer stops, so a day's
 stops are rewritten exactly when its points were (and removed if that export has none for the day).
 
+Known gap: a stop that crosses midnight and later merges into the day before can drop out of the stops files when
+that earlier day is kept; the points files still hold it.
+
 Both exports are fetched and checked before anything is written. Read-only on the pool. The files are private location
 history: they stay in the data dir, and this stage prints counts and days, never positions. Nothing reads these files
 yet: geotagging from them is a later stage.
@@ -20,6 +23,7 @@ BIO_ROVER_URL, BIO_ROVER_DEV and BIO_ROVER_TOKEN_FILE override the defaults; the
 printed. Stdlib only.
 """
 import csv
+import http.client
 import json
 import os
 import sys
@@ -129,9 +133,9 @@ def read_token(token_file):
     try:
         with open(token_file, encoding='utf-8') as fh:
             token = fh.read().strip()
-    except OSError as e:
+    except (OSError, UnicodeError) as e:
         raise RoverTrackError(f'TOKEN file not readable ({type(e).__name__})') from None
-    if not token or len(token.split()) != 1:
+    if not token or len(token.split()) != 1 or not token.isascii():
         raise RoverTrackError('TOKEN file must hold one token with no spaces or line breaks')
     return token
 
@@ -144,8 +148,10 @@ def run(data=DATA, dev=DEV, url=URL, token_file=TOKEN_FILE, get=fetch, now=None)
                  for suffix, (query, time_col, required) in KINDS.items()}
     except urllib.error.HTTPError as e:
         raise RoverTrackError(f'POOL answered HTTP {e.code}') from None
-    except OSError as e:
+    except (OSError, http.client.HTTPException) as e:
         raise RoverTrackError(f'POOL not reachable ({type(e).__name__})') from None
+    except ValueError as e:                                   # a reply that is not the UTF-8 csv the pool writes; cells are not echoed
+        raise RoverTrackError(f'EXPORT not readable ({type(e).__name__})') from None
     report = {**store(folder, parts['q'], parts['stops']), 'untimed': len(parts['q'][2])}
     summary = {'device': dev, 'fetched_utc': (now or datetime.now(timezone.utc)).strftime('%Y-%m-%dT%H:%M:%SZ'),
                'day_is': 'UTC', 'untimed_points': report['untimed'], 'days': index(folder)}

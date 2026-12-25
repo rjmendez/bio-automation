@@ -4,6 +4,7 @@ the pool's own quality test)."""
 from __future__ import annotations
 
 import importlib
+import http.client
 import io
 import json
 import sys
@@ -106,6 +107,11 @@ def test_a_failed_stops_fetch_writes_nothing(rt, tmp_path):
     assert not (tmp_path / "data").exists()
     with pytest.raises(rt.RoverTrackError, match=r"^POOL not reachable \(TimeoutError\)$"):
         _run(rt, tmp_path, stops=TimeoutError("slow"))
+    with pytest.raises(rt.RoverTrackError, match=r"^POOL not reachable \(IncompleteRead\)$"):
+        _run(rt, tmp_path, stops=http.client.IncompleteRead(b"start_utc"))
+    with pytest.raises(rt.RoverTrackError, match=r"^EXPORT not readable \(ValueError\)$"):
+        _run(rt, tmp_path, qcsv=QCSV.replace("2026-12-25T00:00:01.000Z", "40.2"))
+    assert not (tmp_path / "data").exists()
     (report, _), _, _ = _run(rt, tmp_path)                           # same fixture, pool answering: stored
     assert report["written"] == ["2026-12-24", "2026-12-25"]
 
@@ -128,6 +134,11 @@ def test_a_token_file_with_two_lines_is_refused_without_showing_it(rt, tmp_path)
         _run(rt, tmp_path, token="s3cret\nextra\n")
     with pytest.raises(rt.RoverTrackError, match=r"^TOKEN file not readable \(FileNotFoundError\)$"):
         rt.read_token(str(tmp_path / "absent"))
+    (tmp_path / "utf16").write_text("s3cret", encoding="utf-16")
+    with pytest.raises(rt.RoverTrackError, match=r"^TOKEN file not readable \(UnicodeDecodeError\)$"):
+        rt.read_token(str(tmp_path / "utf16"))
+    with pytest.raises(rt.RoverTrackError, match="^TOKEN file must hold one token"):
+        _run(rt, tmp_path, token="\ufeffs3cret\n")
     assert _run(rt, tmp_path, token="  s3cret\n")[1][0][2] == "s3cret"          # one token, surrounding blanks trimmed
 
 
