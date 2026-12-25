@@ -2,22 +2,28 @@
 
     <BIO_DATA>/rover_track/<device>/YYYY-MM-DD.q.csv       every recorded point: utc, lat_deg, lon_deg, grade, accuracy, ...
     <BIO_DATA>/rover_track/<device>/YYYY-MM-DD.stops.csv   averaged position of each stop: start_utc, end_utc, lat_deg, lon_deg, ...
+    <BIO_DATA>/rover_track/<device>/untimed.q.csv          points the rover recorded before it knew the time (latest export only)
     <BIO_DATA>/rover_track/<device>/index.json             rows per day, time of the last fetch
 
 Both files keep the pool's own columns (damanode pool: src/quality.ts QCSV_HEADER, src/stops.ts STOPS_HEADER). A stop
-belongs to the day it starts on. A row without a time (an outage or overrun marker) stays with the timed row before it.
-A day already on disk is replaced only by a version with at least as many rows, so days outlive the pool's own
-retention. Read-only on the pool. The files are private location history: they stay in the data dir, and this stage
-prints counts and days, never positions. Nothing reads these files yet: geotagging from them is a later stage.
+belongs to the day it starts on. Outage and overrun rows carry a time and the grade `gap`, and are filed like points.
+
+A day's points on disk are replaced only by an export with at least as many rows for that day, so days outlive the
+pool's own retention. Stops are derived from the points and a fuller export can hold FEWER, longer stops, so a day's
+stops are rewritten exactly when its points were (and removed if that export has none for the day).
+
+Both exports are fetched and checked before anything is written. Read-only on the pool. The files are private location
+history: they stay in the data dir, and this stage prints counts and days, never positions. Nothing reads these files
+yet: geotagging from them is a later stage.
 
 BIO_ROVER_URL, BIO_ROVER_DEV and BIO_ROVER_TOKEN_FILE override the defaults; the token file is read here and never
 printed. Stdlib only.
 """
 import csv
-import io
 import json
 import os
 import sys
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
@@ -36,8 +42,13 @@ class RoverTrackError(Exception):
     pass
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):   # the Authorization header must not follow a redirect
+        return None
+
+
 def split_days(text, time_col, required):
-    """-> (header line, {YYYY-MM-DD: [csv lines]}, rows dropped for having no time before the first timed row)."""
+    """-> (header line, {YYYY-MM-DD: [csv lines]}, [csv lines without a time])."""
     lines = text.splitlines()
     if not lines:
         raise RoverTrackError('EMPTY export: no header line')
@@ -46,21 +57,18 @@ def split_days(text, time_col, required):
     if missing:
         raise RoverTrackError('HEADER changed: missing column(s) ' + ', '.join(missing))
     col = header.index(time_col)
-    days, day, dropped = {}, None, 0
+    days, untimed = {}, []
     for line in lines[1:]:
         if not line.strip():
             continue
         cells = next(csv.reader([line]))
         stamp = cells[col] if col < len(cells) else ''
-        if stamp:
-            # the pool writes UTC with a Z; the date part is the UTC day
-            datetime.fromisoformat(stamp.replace('Z', '+00:00'))
-            day = stamp[:10]
-        if day is None:
-            dropped += 1
+        if not stamp:
+            untimed.append(line)
             continue
-        days.setdefault(day, []).append(line)
-    return lines[0], days, dropped
+        datetime.fromisoformat(stamp.replace('Z', '+00:00'))   # the pool writes UTC with a Z: the date part is the UTC day
+        days.setdefault(stamp[:10], []).append(line)
+    return lines[0], days, untimed
 
 
 def rows_on_disk(path):
@@ -71,21 +79,32 @@ def rows_on_disk(path):
         return None
 
 
-def store(folder, suffix, header, days):
-    """Write each day's file unless the one on disk has more rows. -> {'written': [days], 'kept': [days]}."""
+def write_csv(path, header, rows):
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8', newline='') as fh:
+        fh.write(header + '\n' + '\n'.join(rows) + '\n')
+    os.replace(tmp, path)
+
+
+def store(folder, q, stops):
+    """q, stops: (header, days, untimed) from split_days. -> {'written': [days], 'kept': [days]}."""
     os.makedirs(folder, exist_ok=True)
+    (q_header, q_days, q_untimed), (s_header, s_days, _) = q, stops
     out = {'written': [], 'kept': []}
-    for day in sorted(days):
-        path = os.path.join(folder, f'{day}.{suffix}.csv')
-        have = rows_on_disk(path)
-        if have is not None and have > len(days[day]):
+    for day in sorted(set(q_days) | set(s_days)):
+        q_path, s_path = (os.path.join(folder, f'{day}.{suffix}.csv') for suffix in ('q', 'stops'))
+        have = rows_on_disk(q_path)
+        if have is not None and have > len(q_days.get(day, [])):
             out['kept'].append(day)
             continue
-        tmp = path + '.tmp'
-        with open(tmp, 'w', encoding='utf-8', newline='') as fh:
-            fh.write(header + '\n' + '\n'.join(days[day]) + '\n')
-        os.replace(tmp, path)
+        if day in q_days:
+            write_csv(q_path, q_header, q_days[day])
+        if day in s_days:
+            write_csv(s_path, s_header, s_days[day])
+        elif os.path.exists(s_path):
+            os.remove(s_path)
         out['written'].append(day)
+    write_csv(os.path.join(folder, 'untimed.q.csv'), q_header, q_untimed)
     return out
 
 
@@ -94,28 +113,42 @@ def index(folder):
     days = {}
     for name in sorted(os.listdir(folder)):
         for suffix, key in (('q', 'points'), ('stops', 'stops')):
-            if name.endswith(f'.{suffix}.csv'):
+            if name.endswith(f'.{suffix}.csv') and name[:2] == '20':
                 days.setdefault(name[:10], {'points': 0, 'stops': 0})[key] = rows_on_disk(os.path.join(folder, name))
     return days
 
 
-def fetch(url, dev, token, query, timeout=280):
+def fetch(url, dev, token, query, timeout=280, opener=None):
     req = urllib.request.Request(f'{url.rstrip("/")}/v1/track/{dev}?{query}',
                                  headers={'Authorization': 'Bearer ' + token, 'User-Agent': 'bio-automation/0.1 (rover track; read-only)'})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with (opener or urllib.request.build_opener(_NoRedirect)).open(req, timeout=timeout) as resp:
         return resp.read().decode('utf-8')
 
 
+def read_token(token_file):
+    try:
+        with open(token_file, encoding='utf-8') as fh:
+            token = fh.read().strip()
+    except OSError as e:
+        raise RoverTrackError(f'TOKEN file not readable ({type(e).__name__})') from None
+    if not token or len(token.split()) != 1:
+        raise RoverTrackError('TOKEN file must hold one token with no spaces or line breaks')
+    return token
+
+
 def run(data=DATA, dev=DEV, url=URL, token_file=TOKEN_FILE, get=fetch, now=None):
-    with open(token_file, encoding='utf-8') as fh:
-        token = fh.read().strip()
+    token = read_token(token_file)
     folder = os.path.join(data, 'rover_track', dev)
-    report = {}
-    for suffix, (query, time_col, required) in KINDS.items():
-        header, days, dropped = split_days(get(url, dev, token, query), time_col, required)
-        report[suffix] = {**store(folder, suffix, header, days), 'dropped': dropped}
+    try:
+        parts = {suffix: split_days(get(url, dev, token, query), time_col, required)
+                 for suffix, (query, time_col, required) in KINDS.items()}
+    except urllib.error.HTTPError as e:
+        raise RoverTrackError(f'POOL answered HTTP {e.code}') from None
+    except OSError as e:
+        raise RoverTrackError(f'POOL not reachable ({type(e).__name__})') from None
+    report = {**store(folder, parts['q'], parts['stops']), 'untimed': len(parts['q'][2])}
     summary = {'device': dev, 'fetched_utc': (now or datetime.now(timezone.utc)).strftime('%Y-%m-%dT%H:%M:%SZ'),
-               'day_is': 'UTC', 'days': index(folder)}
+               'day_is': 'UTC', 'untimed_points': report['untimed'], 'days': index(folder)}
     tmp = os.path.join(folder, 'index.json.tmp')
     with open(tmp, 'w', encoding='utf-8') as fh:
         json.dump(summary, fh, indent=1)
@@ -123,15 +156,14 @@ def run(data=DATA, dev=DEV, url=URL, token_file=TOKEN_FILE, get=fetch, now=None)
     return report, summary
 
 
-def main():
+def main(**kw):
     try:
-        report, summary = run()
+        report, summary = run(**kw)
     except RoverTrackError as e:
         sys.exit(f'rover_track: {e}')
     days = summary['days']
-    print(f"rover_track: {summary['device']}: {len(days)} day(s) on disk" + (f", {min(days)} to {max(days)}" if days else ''))
-    for suffix, r in report.items():
-        print(f"  {suffix}: wrote {len(r['written'])} day(s), kept {len(r['kept'])} fuller on disk, dropped {r['dropped']} untimed row(s)")
+    print(f"rover_track: {summary['device']}: wrote {len(report['written'])} day(s), kept {len(report['kept'])} fuller on disk, "
+          f"{report['untimed']} untimed point(s); {len(days)} day(s) on disk" + (f", {min(days)} to {max(days)}" if days else ''))
 
 
 if __name__ == '__main__':
