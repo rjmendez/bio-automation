@@ -8,6 +8,7 @@ Each check answers ok, warn or fail with a one-line message; the exit code is th
   queue        the database opens and its schema is one this code understands (a database newer than the code is what a rollback to older code meets)
   depth        messages per status, dead-lettered, retrying; failed or dead-lettered messages are a warning
   stuck        the oldest claimed message is within the longest lease a live worker renews; expired claims are being reaped
+  throughput   the queue is draining: pending backlog whose oldest claimable message keeps aging warns past a day, fails past three (a silent stall)
   workers      every heartbeat file: its pid is alive and it beat recently; a stage with waiting work and no live worker is a warning
   crash-loop   the supervisor's worker_guard.json: a worker that keeps exiting within seconds of starting
   gpu          nvidia-smi answers and lists a card (a display-driver reset or a lost card shows here before the next render dies)
@@ -40,7 +41,8 @@ WORKER_MODULES = ("queue", "topics", "inat", "inat_stock", "lightcraft_mcp", "ra
                   "ort_providers", "render", "settings")
 LONGEST_LEASE_S = 6 * 3600.0                   # nas_pipeline.LEASE_MAX_S: a live worker renews its lease for at most this long
 CLAIM_WARN_S = LONGEST_LEASE_S + 1800.0
-PENDING_WARN_S = 24 * 3600.0                   # a claimable message this old and nobody took it
+THROUGHPUT_WARN_S = 24 * 3600.0                # pending backlog whose oldest claimable message has waited this long: the queue is not draining
+THROUGHPUT_FAIL_S = 72 * 3600.0                # ...this long: stalled, not merely behind. The loud tier that catches a multi-day silent stall (workers gone, NAS wedged)
 PACE_WARN_S = 300.0
 GUARD_ALERT_AT = 3                             # worker_guard.GUARD_ALERT_AT
 QUICK_RUN_S = 120.0                            # worker_guard.QUICK_RUN_S
@@ -126,15 +128,30 @@ def check_depth(q: Queue) -> Check:
 
 
 def check_stuck(q: Queue) -> Check:
+    """Claimed-message (lease) health only. A pending backlog that is not draining is check_throughput's concern, not this one."""
     h = q.health()
-    oldest, pending = h["oldest_claimed_age_s"], h["oldest_pending_age_s"]
+    oldest = h["oldest_claimed_age_s"]
     if oldest is not None and oldest > CLAIM_WARN_S:
         return Check("stuck", WARN, f"a message has been claimed for {_age(oldest)}, longer than any live worker keeps a lease ({_age(LONGEST_LEASE_S)})")
     if h["expired_claims"]:
         return Check("stuck", WARN, f"{h['expired_claims']} claimed messages have an expired lease (their worker died); the upkeep reaper or the next claim returns them")
-    if pending is not None and pending > PENDING_WARN_S:
-        return Check("stuck", WARN, f"the oldest claimable message has waited {_age(pending)}")
     return Check("stuck", OK, "nothing claimed longer than a lease" + (f"; oldest claim {_age(oldest)}" if oldest is not None else ""))
+
+
+def check_throughput(q: Queue) -> Check:
+    """Is the queue draining? A pending backlog whose oldest claimable message keeps aging means work arrives but nothing finishes it: a warning
+    past THROUGHPUT_WARN_S, and a FAIL past THROUGHPUT_FAIL_S. The FAIL tier is the loud signal a multi-day silent stall needs (the 19-day net-use
+    hang showed only as 'no workers'); draining keeps the oldest pending message young because workers keep claiming the front."""
+    h = q.health()
+    pending = h["counts"].get("pending", 0)
+    age = h["oldest_pending_age_s"]
+    if not pending or age is None:
+        return Check("throughput", OK, f"{pending} pending, nothing stalled")
+    if age > THROUGHPUT_FAIL_S:
+        return Check("throughput", FAIL, f"{pending} pending and the oldest has waited {_age(age)} (over {_age(THROUGHPUT_FAIL_S)}): the pipeline has stalled, not merely fallen behind")
+    if age > THROUGHPUT_WARN_S:
+        return Check("throughput", WARN, f"{pending} pending and the oldest has waited {_age(age)}: the backlog is not draining")
+    return Check("throughput", OK, f"{pending} pending, oldest {_age(age)} (draining)")
 
 
 def check_workers(q: Queue | None, heartbeat_dir: Path | str, *, now: float, alive: Callable[[int], bool] = worker_runtime.pid_alive) -> Check:
@@ -253,7 +270,7 @@ def run_checks(*, db: Path | str | None = None, pipeline_dir: Path | str | None 
     checks.append(queue_check)
     try:
         if q is not None:
-            checks += [check_depth(q), check_stuck(q)]
+            checks += [check_depth(q), check_stuck(q), check_throughput(q)]
         checks.append(check_workers(q, pipeline_dir / "heartbeats", now=now, **({"alive": alive} if alive else {})))
     finally:
         if q is not None:
