@@ -2012,13 +2012,13 @@ class TestEnsureOnGpu:
 
     def test_a_model_that_never_lands_on_the_gpu_is_refused_after_the_wait(self):
         api, clock = _GpuApi(vram=[60]), _Clock()                # always CPU-partial
-        with pytest.raises(VisionError, match=r"vis:1 is not fully on the GPU after 18s"):
+        with pytest.raises(social.GpuBusyError, match=r"vis:1 is not fully on the GPU after 18s"):   # GpuBusyError so the CLI can tell contention from a real failure and defer
             social._ensure_on_gpu("vis:1", api, wait_s=18, poll_s=6, sleep=clock.sleep, clock=clock.now)
         assert clock.t == 18.0
 
     def test_a_zero_wait_refuses_a_model_that_is_not_already_on_the_gpu(self):
         api, clock = _GpuApi(vram=[60]), _Clock()                # the positive twin is the already-on-GPU case above
-        with pytest.raises(VisionError, match=r"vis:1 is not fully on the GPU after 0s"):
+        with pytest.raises(social.GpuBusyError, match=r"vis:1 is not fully on the GPU after 0s"):
             social._ensure_on_gpu("vis:1", api, wait_s=0, poll_s=6, sleep=clock.sleep, clock=clock.now)
         assert [p for p, _ in api.calls] == ["/api/ps"]          # refused on the first check, nothing loaded
         assert clock.t == 0.0
@@ -2053,3 +2053,40 @@ class TestDraftMonthGpuWait:
                                keep_pending=1, model="vis:1", fetch=RecordingFetch({1: observation(1)}), read_label=labels,
                                describe_fn=desc, pick_model=no_model, style_source=lambda: None, ensure_gpu=refuse)
         assert desc.calls == []                                  # gated before any inference
+
+
+class TestSocialDraftDefersOnBusyGpu:
+    def _args(self, tmp_path):
+        import argparse
+        return argparse.Namespace(date="2026-10-21", index=str(tmp_path / "i.json"), gallery_dir=str(tmp_path / "g"),
+                                  keep_pending=None, no_themes=True)
+
+    def _stub_deps(self, monkeypatch, tmp_path):
+        from bio_automation import cli, social, social_rules
+        rules = rules_with(themes=False, lower_quality_photos=False)          # built before the patch; skips the themed and local-photo paths
+        monkeypatch.setattr(social_rules, "load_rules", lambda *a, **k: rules)
+        monkeypatch.setattr(social, "load_index", lambda p: {"files": {}})
+        monkeypatch.setattr(social, "Ledger", lambda *a, **k: object())       # unused once draft_month and run_maintenance are stubbed
+        monkeypatch.setattr(cli, "run_maintenance", lambda *a, **k: None)
+        return cli, social
+
+    def test_a_busy_gpu_defers_the_run_with_exit_zero_and_no_failure(self, tmp_path, monkeypatch, capsys):
+        cli, social = self._stub_deps(monkeypatch, tmp_path)
+
+        def busy(*a, **k):
+            raise social.GpuBusyError("vis:1 is not fully on the GPU after 600s (loaded: None); the shared GPUs stayed busy")
+
+        monkeypatch.setattr(social, "draft_month", busy)
+        assert cli.cmd_social_draft(self._args(tmp_path)) == 0                 # exit 0 => social-prep marks the step ok, no prep_failed alert
+        report = json.loads(capsys.readouterr().out)
+        assert report["deferred"].startswith("vis:1 is not fully on the GPU") and report["local_photos"] == 0 and report["withdrawn"] == []
+
+    def test_a_different_vision_failure_is_not_swallowed(self, tmp_path, monkeypatch):
+        cli, social = self._stub_deps(monkeypatch, tmp_path)
+
+        def broken(*a, **k):
+            raise social.VisionError("vis:1 returned no alt text")            # a real failure, not GPU contention: it must still fail the step
+
+        monkeypatch.setattr(social, "draft_month", broken)
+        with pytest.raises(VisionError, match=r"returned no alt text"):
+            cli.cmd_social_draft(self._args(tmp_path))

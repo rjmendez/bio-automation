@@ -82,6 +82,11 @@ class VisionError(SocialError):
     """The local vision model is missing, failed, or did not run fully on the GPU."""
 
 
+class GpuBusyError(VisionError):
+    """The vision model could not get a GPU slot within the wait: the shared GPUs are held by other work. Not a fault of the drafter -- the
+    caller may defer and try again next run rather than fail. (CPU inference is still never done.)"""
+
+
 class SkipObservation(SocialError):
     """This observation cannot be posted (casual, deleted, no taxon); the next candidate is tried."""
 
@@ -686,17 +691,17 @@ def _fully_on_gpu(m: dict | None) -> bool:
 
 def _ensure_on_gpu(model: str, api: Callable = _ollama, *, wait_s: float | None = None, poll_s: float | None = None,
                    sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic) -> None:
-    """Block until Ollama holds `model` wholly on the GPU, (re)loading it as needed, then return; raise VisionError if it is not on the GPU
+    """Block until Ollama holds `model` wholly on the GPU, (re)loading it as needed, then return; raise GpuBusyError if it is not on the GPU
     within `wait_s`. The GPUs are shared with other Ollama instances, so a slot can be busy for a while and this rides out that contention.
-    CPU inference is never accepted: a model that will not fit on the GPU still raises. `wait_s`/`poll_s` default to settings; `sleep`/`clock`
-    are injected in tests so they need not pass real time."""
+    CPU inference is never accepted: a model that will not fit on the GPU in time raises instead (the caller may defer and retry next run).
+    `wait_s`/`poll_s` default to settings; `sleep`/`clock` are injected in tests so they need not pass real time."""
     wait_s = settings.VISION_GPU_WAIT_S if wait_s is None else wait_s
     poll_s = settings.VISION_GPU_POLL_S if poll_s is None else poll_s
     deadline = clock() + wait_s
     m = _loaded_model(model, api)
     while not _fully_on_gpu(m):
         if clock() >= deadline:
-            raise VisionError(f"{model} is not fully on the GPU after {wait_s:.0f}s (loaded: {m and (m.get('size_vram'), m.get('size'))}); refusing CPU inference")
+            raise GpuBusyError(f"{model} is not fully on the GPU after {wait_s:.0f}s (loaded: {m and (m.get('size_vram'), m.get('size'))}); the shared GPUs stayed busy")
         if m is not None:                                          # a partial (CPU) copy holds the name: drop it so the reload can land on the GPU once a slot frees
             api("/api/generate", {"model": model, "keep_alive": 0})
         sleep(poll_s)
