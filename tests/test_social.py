@@ -1949,3 +1949,107 @@ class TestConsoleEncoding:
         cli.tolerate_console_encoding()
         print("still works")
         assert sys.stdout.getvalue() == "still works\n"
+
+
+class _GpuApi:
+    """Records Ollama calls. /api/ps reports `model` with `size` and a size_vram taken in turn from `vram` (one value per read; None =
+    the model is not loaded, so ps lists nothing); the last value repeats once the list runs out. /api/generate only records."""
+
+    def __init__(self, vram, size=100, model="vis:1"):
+        self.vram, self.size, self.model = list(vram), size, model
+        self.calls = []
+        self._i = 0
+
+    def __call__(self, path, body=None, **kw):
+        self.calls.append((path, body))
+        if path == "/api/ps":
+            v = self.vram[self._i] if self._i < len(self.vram) else self.vram[-1]
+            self._i += 1
+            return {"models": [] if v is None else [{"name": self.model, "size": self.size, "size_vram": v}]}
+        if path == "/api/generate":
+            return {}
+        raise AssertionError(path)
+
+
+class _Clock:
+    """A fake monotonic clock that advances only when sleep() is called, so a wait loop runs in no real time."""
+
+    def __init__(self):
+        self.t = 0.0
+
+    def now(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.t += seconds
+
+
+class TestFullyOnGpu:
+    def test_vram_at_or_above_the_size_is_on_the_gpu(self):
+        assert social._fully_on_gpu({"size": 100, "size_vram": 100}) is True        # exactly placed
+        assert social._fully_on_gpu({"size": 100, "size_vram": 140}) is True        # fully placed, with headroom
+
+    def test_a_short_absent_or_zero_size_entry_is_not_on_the_gpu(self):
+        assert social._fully_on_gpu({"size": 100, "size_vram": 99}) is False         # one byte in system RAM is still CPU inference
+        assert social._fully_on_gpu(None) is False                                   # not loaded at all
+        assert social._fully_on_gpu({"size": 0, "size_vram": 0}) is False            # a 0-size entry is not really a loaded model
+
+
+class TestEnsureOnGpu:
+    def test_a_model_already_wholly_on_the_gpu_returns_at_once_without_loading(self):
+        api, clock = _GpuApi(vram=[100]), _Clock()
+        social._ensure_on_gpu("vis:1", api, wait_s=600, poll_s=6, sleep=clock.sleep, clock=clock.now)
+        assert [p for p, _ in api.calls] == ["/api/ps"]          # one placement check, nothing (re)loaded
+        assert clock.t == 0.0                                    # and no waiting
+
+    def test_it_waits_out_a_busy_gpu_and_returns_once_the_model_lands_on_the_gpu(self):
+        api, clock = _GpuApi(vram=[None, 60, 100]), _Clock()     # not loaded, then CPU-partial, then wholly on the GPU
+        social._ensure_on_gpu("vis:1", api, wait_s=600, poll_s=6, sleep=clock.sleep, clock=clock.now)
+        gen = [body for p, body in api.calls if p == "/api/generate"]
+        assert {"model": "vis:1", "keep_alive": 0} in gen        # dropped the CPU-partial copy so the reload could land on the GPU
+        assert [b for b in gen if b.get("keep_alive") == "10m"]  # and (re)loaded it
+        assert clock.t == 12.0                                   # two 6 s polls, no more
+
+    def test_a_model_that_never_lands_on_the_gpu_is_refused_after_the_wait(self):
+        api, clock = _GpuApi(vram=[60]), _Clock()                # always CPU-partial
+        with pytest.raises(VisionError, match=r"vis:1 is not fully on the GPU after 18s"):
+            social._ensure_on_gpu("vis:1", api, wait_s=18, poll_s=6, sleep=clock.sleep, clock=clock.now)
+        assert clock.t == 18.0
+
+    def test_a_zero_wait_refuses_a_model_that_is_not_already_on_the_gpu(self):
+        api, clock = _GpuApi(vram=[60]), _Clock()                # the positive twin is the already-on-GPU case above
+        with pytest.raises(VisionError, match=r"vis:1 is not fully on the GPU after 0s"):
+            social._ensure_on_gpu("vis:1", api, wait_s=0, poll_s=6, sleep=clock.sleep, clock=clock.now)
+        assert [p for p, _ in api.calls] == ["/api/ps"]          # refused on the first check, nothing loaded
+        assert clock.t == 0.0
+
+
+class TestDraftMonthGpuWait:
+    def _one_research_grade_obs(self, tmp_path):
+        g = tmp_path / "gallery"
+        jpeg(g / "2024/2024-10/a.jpg", size=(300, 200))
+        return g, {"files": {"2024/2024-10/a.jpg": 1}}
+
+    def test_the_waiter_runs_with_the_resolved_model_before_any_alt_text(self, tmp_path):
+        g, index = self._one_research_grade_obs(tmp_path)
+        desc = RecordingDescribe()
+        seen = []
+        report = social.draft_month(index, Ledger(tmp_path / "l.jsonl"), today=dt.date(2026, 10, 21), gallery_dir=g, drafts_dir=tmp_path / "d",
+                                    keep_pending=1, model="vis:1", fetch=RecordingFetch({1: observation(1)}), read_label=labels,
+                                    describe_fn=desc, pick_model=no_model, style_source=lambda: None,
+                                    ensure_gpu=lambda m: seen.append((m, len(desc.calls))))
+        assert report["drafted"] == ["2026-10-obs1"]
+        assert seen == [("vis:1", 0)]                            # called once, with the resolved model, before any image was described
+
+    def test_a_wait_failure_stops_the_run_before_any_alt_text(self, tmp_path):
+        g, index = self._one_research_grade_obs(tmp_path)
+        desc = RecordingDescribe()
+
+        def refuse(model):
+            raise VisionError(f"{model} is not fully on the GPU after 600s (loaded: None); refusing CPU inference")
+
+        with pytest.raises(VisionError, match=r"vis:1 is not fully on the GPU"):
+            social.draft_month(index, Ledger(tmp_path / "l.jsonl"), today=dt.date(2026, 10, 21), gallery_dir=g, drafts_dir=tmp_path / "d",
+                               keep_pending=1, model="vis:1", fetch=RecordingFetch({1: observation(1)}), read_label=labels,
+                               describe_fn=desc, pick_model=no_model, style_source=lambda: None, ensure_gpu=refuse)
+        assert desc.calls == []                                  # gated before any inference
