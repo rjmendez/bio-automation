@@ -181,6 +181,27 @@ failing step, lock file); `scripts/run-suggest-refresh.ps1` wraps it and registe
 last calibration unless `--all` (a full backfill is 21 k photos, 3 GB). Run a worktree's stages with `PYTHONPATH=<tree>\src` (editable-install trap) and the
 GPU venv `D:\venvs\bioclip` (`HF_HOME=D:\bio-cache\models\hf`, `HF_HUB_OFFLINE=1`). CI has no `qdrant-client` or `torch`: tests use recording fakes.
 
+## Plain language (ISO 24495-1)
+
+Write code and comments so the next reader can **find, understand, and use** them
+(ISO 24495-1:2023; Loci investigation `iso-24495-1-plain-language`). These are
+principles, not metrics — do not add numeric style limits and call them "ISO".
+
+- **Relevant:** comment the *why* and the non-obvious (intent, invariants, the
+  measured facts this repo already records), never a restatement of the code.
+  Delete dead and commented-out code.
+- **Findable:** an orienting module/file docstring; public entry points before
+  private helpers; related code grouped; names that reveal intent so behaviour is
+  greppable.
+- **Understandable:** one name per concept across the codebase; familiar words;
+  small single-purpose functions; guard clauses / early returns over deep nesting.
+- **Usable:** docstrings state inputs, outputs, raised errors, and the paths/units
+  they assume; error messages say what to do next.
+- A stale comment that contradicts the code is worse than none — update or delete
+  it in the same change. Claim "fast"/"safe"/"atomic" only when measured.
+- The reader test is a non-author review: can a fresh reader find, understand, and
+  use it without reading the whole body?
+
 ## Test-writing rules
 
 These apply to every test added or edited in this repo, no exceptions:
