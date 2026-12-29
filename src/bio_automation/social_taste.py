@@ -9,6 +9,10 @@
   photo_cache_cap  (maintenance, 80)     settings.INAT_BEST_PHOTO_DIR is kept under <value> GB: least recently used files first, never one
                                          a pending (drafted/approved) draft still names, never anything outside that directory.
 
+rank_themes is the theme-level sibling of expected_likes, used by the drafter (not a hook): a themed order run only ever holds one theme, so
+engagement cannot sort theme against theme there; rank_themes orders a weekday's competing themes by the same empirical-Bayes shrinkage over
+the engagement log's `theme` field, so the strong theme wins a scarce slot while the per-observation term still ranks inside it.
+
 The three order hooks only reorder (stable, nothing is removed), so a short list is never made shorter and every candidate is still drafted in
 time. But a drafting run takes only the top of the ordered list, so the order decides which candidates are drafted SOONEST: expected_likes keeps
 classes rotating and variety (LAST) keeps genera rotating, and it is that rotation -- not the reorder-only property -- that stops one clade from
@@ -213,6 +217,54 @@ def expected_likes(ctx: dict):
     # so equal-score and unknown-kind candidates keep their incoming order. Nothing is removed.
     ctx["candidates"].sort(key=lambda o: (_clade(_entry(taxonomy, o)) in recent_classes, -round(scored[o], EXPECTED_ROUND)))
     return None
+
+
+# --------------------------------------------------------------------------------------------------- engaging themes first
+#
+# The taxonomic term above ranks observations WITHIN one order run, but every themed order run holds a single theme (draft_themes calls the
+# hook once per theme), so it can never sort theme against theme. A weekday that carries more themes than the drafter has slots picks between
+# them by the calendar's week rotation alone, blind to the fact that (measured) texture-tuesday ~8.4 and mushroom-monday ~7.0 engage while
+# beetle-tuesday ~3.0 and bee-wednesday ~2.3 do not. rank_themes is the parallel, per-theme empirical-Bayes term for that choice: it runs over
+# the whole theme, not one observation, so draft_themes applies it where the theme is actually known -- when it selects the day's themes --
+# and the taxonomic term goes on ranking observations inside the chosen theme.
+
+def _theme_table(k: int, log=None) -> dict | None:
+    """The engagement history BY THEME as {prior, groups, k}: prior is the overall mean score of every posted snapshot; groups maps each
+    theme slug to [posts, total score]. None when there is no engagement snapshot yet (so the theme order is left alone). The theme comes
+    from the snapshot line's own `theme` field, which social_engagement writes for every post ("single" for an ordinary one-photo post)."""
+    from . import social_engagement as se
+
+    snaps = se.latest_per_post(se.read_snapshots(log))
+    if not snaps:
+        return None
+    groups: dict[str, list[int]] = {}
+    for s in snaps:
+        g = groups.setdefault(s.get("theme") or "single", [0, 0])
+        g[0] += 1
+        g[1] += se.score(s)
+    return {"prior": statistics.mean(se.score(s) for s in snaps), "groups": groups, "k": max(1, int(k))}
+
+
+def _theme_score(table: dict, theme_key: str) -> float:
+    """The expected engagement of one theme: the overall average pulled toward the theme's own average, shrunk by the weight k so a theme
+    with few posts barely moves off the prior. The same empirical-Bayes shrinkage _expected_score uses, as one term for the whole theme."""
+    est = float(table["prior"])
+    g = table["groups"].get(theme_key)
+    if g:
+        posts, total = g
+        est = (total + table["k"] * est) / (posts + table["k"])
+    return est
+
+
+def rank_themes(day_themes: list, k: int, *, log=None) -> list:
+    """`day_themes` (one weekday's themes, in the calendar's week-rotated order) reordered most-engaging first, so when a day carries more
+    themes than the drafter has slots the strong theme takes the slot. Empirical-Bayes over the engagement log's `theme` field, the same
+    shrinkage expected_likes uses on taxa. Stable: themes of equal estimate -- and every theme when there is no engagement snapshot yet --
+    keep their incoming rotation order, so a day with no history still rotates exactly as before. Returns a new list; nothing is dropped."""
+    table = _theme_table(k, log=log)
+    if table is None:
+        return list(day_themes)
+    return sorted(day_themes, key=lambda t: -round(_theme_score(table, t.key), EXPECTED_ROUND))
 
 
 # --------------------------------------------------------------------------------------------------- photo cache cap

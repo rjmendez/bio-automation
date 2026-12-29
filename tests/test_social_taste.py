@@ -41,12 +41,15 @@ def entry_full(kingdom=None, klass=None, genus=None, species=None, observed_on=N
     return {"taxon": {"name": species or genus or klass or kingdom, "rank": rank, "lineage": lineage}, "observed_on": observed_on}
 
 
-def snap(draft_id, likes=0, reposts=0, replies=0, quotes=0):
-    """Append one engagement snapshot line for a posted draft to settings.SOCIAL_ENGAGEMENT_LOG (the real format social_engagement writes)."""
+def snap(draft_id, likes=0, reposts=0, replies=0, quotes=0, theme=None):
+    """Append one engagement snapshot line for a posted draft to settings.SOCIAL_ENGAGEMENT_LOG (the real format social_engagement writes).
+    `theme` is written only when given, so a snapshot with no theme exercises the "single" default the reader applies."""
     path = Path(settings.SOCIAL_ENGAGEMENT_LOG)
     path.parent.mkdir(parents=True, exist_ok=True)
     rec = {"uri": f"at://{draft_id}", "at": NOW.isoformat(timespec="seconds"), "draft_id": draft_id,
            "likeCount": likes, "repostCount": reposts, "replyCount": replies, "quoteCount": quotes}
+    if theme is not None:
+        rec["theme"] = theme
     with open(path, "a", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(rec, sort_keys=True) + "\n")
 
@@ -298,6 +301,77 @@ class TestExpectedLikes:
         ledger = self.history(tmp_path, {"d100": (100, 10)})
         got = order(tmp_path, [1, 2], ledger=ledger, rules=rules_with(variety=False))
         assert sorted(got) == [1, 2] and len(got) == 2
+
+
+class TestRankThemes:
+    """rank_themes: a weekday's competing themes reordered by per-theme empirical-Bayes engagement -- the SAME shrinkage expected_likes
+    applies to taxa, one term for the whole theme -- so a strong theme wins a scarce drafting slot; stable, and a no-op without history."""
+
+    def themes(self, *keys):
+        from bio_automation.themes import Theme
+        return [Theme(k, k.title(), 1, (), "", {"order": ["X"]}, {}) for k in keys]
+
+    def test_the_more_engaging_theme_is_ordered_first(self, tmp_path):
+        snap("tx1", likes=8, theme="texture-tuesday")
+        snap("tx2", likes=8, theme="texture-tuesday")                    # texture mean 8
+        snap("bt1", likes=3, theme="beetle-tuesday")
+        snap("bt2", likes=3, theme="beetle-tuesday")                     # beetle mean 3; prior 5.5, k=1 -> texture 7.2, beetle 3.8
+        got = social_taste.rank_themes(self.themes("beetle-tuesday", "texture-tuesday"), 1)
+        assert [t.key for t in got] == ["texture-tuesday", "beetle-tuesday"]
+
+    def test_positive_twin_when_beetle_engages_more_it_is_ordered_first(self, tmp_path):
+        snap("tx1", likes=3, theme="texture-tuesday")
+        snap("tx2", likes=3, theme="texture-tuesday")
+        snap("bt1", likes=8, theme="beetle-tuesday")
+        snap("bt2", likes=8, theme="beetle-tuesday")                     # mirror image: beetle 7.2, texture 3.8
+        got = social_taste.rank_themes(self.themes("beetle-tuesday", "texture-tuesday"), 1)
+        assert [t.key for t in got] == ["beetle-tuesday", "texture-tuesday"]
+
+    def test_the_shrinkage_weight_pulls_a_thin_theme_estimate_toward_the_overall_average(self, tmp_path):
+        snap("a", likes=12, theme="texture-tuesday")
+        snap("b", likes=0, theme="single")                              # prior = mean(12, 0) = 6.0
+        t1 = social_taste._theme_table(1)
+        t9 = social_taste._theme_table(9)
+        assert t1["prior"] == 6.0 and t9["prior"] == 6.0
+        assert t1["groups"]["texture-tuesday"] == [1, 12] and t1["groups"]["single"] == [1, 0]
+        assert social_taste._theme_score(t1, "texture-tuesday") == pytest.approx((12 + 1 * 6.0) / (1 + 1))     # 9.0
+        assert social_taste._theme_score(t9, "texture-tuesday") == pytest.approx((12 + 9 * 6.0) / (1 + 9))     # 6.6
+
+    def test_a_theme_with_no_posts_gets_exactly_the_overall_average(self, tmp_path):
+        snap("a", likes=12, theme="texture-tuesday")
+        snap("b", likes=0, theme="texture-tuesday")                     # prior = 6.0
+        t = social_taste._theme_table(4)
+        assert social_taste._theme_score(t, "jumping-spider-friday") == pytest.approx(6.0)     # never posted: the prior, unmoved
+
+    def test_reposts_replies_and_quotes_count_toward_a_theme_not_only_likes(self, tmp_path):
+        snap("a", likes=1, reposts=2, replies=3, quotes=4, theme="texture-tuesday")
+        t = social_taste._theme_table(4)
+        assert t["groups"]["texture-tuesday"] == [1, 10] and t["prior"] == 10.0                 # 1 + 2 + 3 + 4
+
+    def test_a_snapshot_without_a_theme_counts_as_single(self, tmp_path):
+        snap("a", likes=5)                                              # no theme field written
+        assert social_taste._theme_table(4)["groups"] == {"single": [1, 5]}
+
+    def test_positive_twin_a_snapshot_with_a_theme_counts_under_that_theme(self, tmp_path):
+        snap("a", likes=5, theme="mushroom-monday")
+        assert social_taste._theme_table(4)["groups"] == {"mushroom-monday": [1, 5]}
+
+    def test_no_engagement_snapshot_yields_no_table_and_leaves_the_theme_order_alone(self, tmp_path):
+        assert not Path(settings.SOCIAL_ENGAGEMENT_LOG).exists()
+        assert social_taste._theme_table(4) is None
+        got = social_taste.rank_themes(self.themes("beetle-tuesday", "texture-tuesday"), 4)
+        assert [t.key for t in got] == ["beetle-tuesday", "texture-tuesday"]                     # incoming (rotation) order, unchanged
+
+    def test_themes_of_equal_engagement_keep_their_incoming_rotation_order(self, tmp_path):
+        snap("a", likes=5, theme="beetle-tuesday")
+        snap("b", likes=5, theme="texture-tuesday")                     # equal means -> equal estimate; a stable sort must not swap them
+        assert [t.key for t in social_taste.rank_themes(self.themes("beetle-tuesday", "texture-tuesday"), 4)] == ["beetle-tuesday", "texture-tuesday"]
+        assert [t.key for t in social_taste.rank_themes(self.themes("texture-tuesday", "beetle-tuesday"), 4)] == ["texture-tuesday", "beetle-tuesday"]
+
+    def test_nothing_is_dropped(self, tmp_path):
+        snap("a", likes=8, theme="texture-tuesday")
+        got = social_taste.rank_themes(self.themes("beetle-tuesday", "texture-tuesday", "moth-monday"), 4)
+        assert sorted(t.key for t in got) == ["beetle-tuesday", "moth-monday", "texture-tuesday"]
 
 
 class Cache:
