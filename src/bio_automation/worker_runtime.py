@@ -55,7 +55,9 @@ def settle(q, message, exc: BaseException, *, worker_id: str, max_attempts: int 
     dead-letter table when its attempts are used up. A GPU fault waits GPU_RETRY_S. QueueLeaseLost (the claim was lost) propagates."""
     max_attempts = MAX_ATTEMPTS if max_attempts is None else max_attempts
     reason = f"{type(exc).__name__}: {exc}"
-    gpu = is_gpu_fault(reason)
+    # by text (CUDA/driver/engine markers) OR by the exception itself: a LightCraftGpuError with gpu_disabled means the engine is latched to the
+    # CPU and will fail every further render, so the worker must restart even when the fallback wording carries no known marker.
+    gpu = is_gpu_fault(reason) or bool(getattr(exc, "gpu_disabled", False))
     delay = max(GPU_RETRY_S, retry_delay_s(message.attempts)) if gpu else retry_delay_s(message.attempts)
     outcome = q.retry(message.id, reason, worker_id=worker_id, delay_s=delay, max_attempts=max_attempts)
     return Settled(outcome, delay, gpu, reason)

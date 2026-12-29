@@ -234,6 +234,20 @@ class TestGpuFallback:
         lm.render_retouched(lib, 7, tmp_path / "x.jpg", sleep=lib.sleep, clock=Clock())
         assert [c[0] for c in lib.calls] == ["cmd_photo_inspect", "export"]
 
+    def test_a_per_render_fallback_with_the_gpu_still_on_is_not_flagged_disabled(self, tmp_path, event_log):
+        fell = {**GPU_OK, "lastFallback": {"photo": 7, "why": "out of device memory"}}   # enabled still True: one render fell back
+        lib = RenderLib(history=[], gpu_states=[GPU_OK, fell])
+        with pytest.raises(lm.LightCraftGpuError) as ei:
+            lm.render_retouched(lib, 7, tmp_path / "x.jpg", sleep=lib.sleep, clock=Clock())
+        assert ei.value.gpu_disabled is False                    # retry the frame; the engine is still on the GPU for the next one
+
+    def test_a_disabled_gpu_flags_the_engine_so_the_worker_restarts(self, tmp_path, event_log):
+        off = {**GPU_OK, "enabled": False, "reason": "a GPU render panicked; the GPU is not used again"}   # engine latched to CPU
+        lib = RenderLib(history=[], gpu_states=[GPU_OK, off])
+        with pytest.raises(lm.LightCraftGpuError) as ei:
+            lm.render_retouched(lib, 7, tmp_path / "x.jpg", sleep=lib.sleep, clock=Clock())
+        assert ei.value.gpu_disabled is True                     # worker_runtime.settle reads this to force a fresh-engine restart
+
 
 class TestCheckGpuState:
     def test_an_enabled_available_gpu_passes(self):

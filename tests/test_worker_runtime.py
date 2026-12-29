@@ -71,6 +71,20 @@ class TestSettle:
         s = wr.settle(q, m, RuntimeError("a GPU render panicked"), worker_id="w", max_attempts=4)
         assert (s.outcome, s.delay_s, s.gpu_fault) == ("retry", 300.0, True)
 
+    def test_a_latched_gpu_is_a_fault_even_without_a_marker_in_the_text(self, tmp_path):
+        q, m, _ = self.claim(tmp_path)
+        err = ValueError("photo 2600: rendered on the cpu, not the gpu")   # no GPU_FAULT_MARKER in this wording
+        err.gpu_disabled = True                                           # but the engine reports its GPU off: it is latched
+        s = wr.settle(q, m, err, worker_id="w", max_attempts=4)
+        assert (s.outcome, s.delay_s, s.gpu_fault) == ("retry", 300.0, True)
+
+    def test_the_same_text_with_the_gpu_still_enabled_is_an_ordinary_backoff(self, tmp_path):
+        q, m, _ = self.claim(tmp_path)
+        err = ValueError("photo 2600: rendered on the cpu, not the gpu")   # identical wording
+        err.gpu_disabled = False                                          # engine GPU still on: a per-render fallback, not a latch
+        s = wr.settle(q, m, err, worker_id="w", max_attempts=4)
+        assert (s.outcome, s.delay_s, s.gpu_fault) == ("retry", 60.0, False)
+
     def test_the_last_allowed_attempt_dead_letters(self, tmp_path):
         q, m, _ = self.claim(tmp_path, attempts_before=2)
         assert m.attempts == 3
