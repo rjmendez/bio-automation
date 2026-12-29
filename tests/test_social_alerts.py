@@ -644,7 +644,7 @@ Changes since yesterday:
 
 ## Next three days
 
-- 2026-10-24 Sat: Wildflower Saturday (draft 2026-10-24-wildflower-saturday: drafted)
+- 2026-10-24 Sat: Spider Saturday (draft 2026-10-24-wildflower-saturday: drafted)
 - 2026-10-25 Sun: Slime Mold Sunday (no draft yet)
 - 2026-10-26 Mon: Mushroom Monday (no draft yet)
 
