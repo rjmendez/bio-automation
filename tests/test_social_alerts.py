@@ -331,6 +331,28 @@ def test_casual_observations_are_not_stock(env):
     assert stock(env)["low_stock:mushroom-monday"].message.startswith("Mushroom Monday: 0 post(s) left (0 unclaimed")
 
 
+STAGE_SLAS = {"engagement": 3.0, "draft": 3.0, "post": 2.0}
+
+
+def test_stage_stale_fires_for_an_old_draft_but_not_a_fresh_one(env):
+    assert "stage_stale" not in env.kinds(stage_slas=STAGE_SLAS)        # the default env drafted and posted today: nothing stale
+    old = dt.datetime(2026, 10, 18, 7, 0, tzinfo=TZ).isoformat(timespec="seconds")   # the only draft is 5+ days old; the posts stay today
+    env.set_ledger([{"at": at(8, 16), "event": "posted", "draft_id": "a", "obs_id": 1},
+                    {"at": old, "event": "drafted", "draft_id": "c", "obs_id": 3, "month": "2026-10"}])
+    stale = [(a.kind, a.level, a.key, a.message) for a in env.scan(stage_slas=STAGE_SLAS)[0] if a.kind == "stage_stale"]
+    assert stale == [("stage_stale", "warning", "stage_stale:draft:2026-10-23",
+                      f"drafting last succeeded 5.3 days ago ({old}), over the 3-day limit: no new draft has been produced (check `bio social-prep` and the themed stock)")]
+
+
+def test_stage_stale_reads_the_engagement_log(env, tmp_path):
+    eng = tmp_path / "engagement.jsonl"
+    eng.write_text(json.dumps({"uri": "at://x", "at": at(9, 0)}) + "\n", encoding="utf-8")       # a snapshot from today
+    assert "stage_stale" not in [a.kind for a in env.scan(stage_slas=STAGE_SLAS, engagement_file=eng)[0]]
+    old = dt.datetime(2026, 10, 17, 9, 0, tzinfo=TZ).isoformat(timespec="seconds")               # the newest snapshot is 6+ days old
+    eng.write_text(json.dumps({"uri": "at://x", "at": old}) + "\n", encoding="utf-8")
+    assert [a.key for a in env.scan(stage_slas=STAGE_SLAS, engagement_file=eng)[0] if a.kind == "stage_stale"] == ["stage_stale:engagement:2026-10-23"]
+
+
 def test_queue_empty_and_its_twin(env):
     env.set_ledger([{"at": at(8, 16), "event": "posted", "draft_id": "a"}, {"at": at(12, 5), "event": "posted", "draft_id": "b"}])
     alerts, _ = env.scan()
@@ -338,6 +360,58 @@ def test_queue_empty_and_its_twin(env):
     env.set_ledger([{"at": at(8, 16), "event": "posted", "draft_id": "a"}, {"at": at(12, 5), "event": "posted", "draft_id": "b"},
                     {"at": at(9, 0), "event": "drafted", "draft_id": "n"}, {"at": at(9, 1), "event": "approved", "draft_id": "n"}])
     assert env.kinds() == []
+
+
+def _established(recent):
+    """Five posts on earlier days set a cadence before the 3-day window; `recent` are the ledger records inside it."""
+    return [{"at": at(12, 0, day=d), "event": "posted", "draft_id": f"old{d}"} for d in (15, 16, 17, 18, 19)] + recent
+
+
+def test_low_throughput_when_scheduled_posts_fall_below_the_floor(env):
+    env.set_ledger(_established([{"at": at(12, 0, day=21), "event": "posted", "draft_id": "r1"},
+                                 {"at": at(9, 0, day=23), "event": "drafted", "draft_id": "n", "month": "2026-10"}]))
+    low = [a for a in env.scan()[0] if a.kind == "low_throughput"]
+    assert len(low) == 1
+    assert (low[0].level, low[0].key) == ("warning", "low_throughput:2026-10-23")
+    assert low[0].message == ("1 scheduled post(s) in the last 3 days (0.3/day), under the 1.5/day floor: "
+                              "the drafter is not keeping up (check social-prep and the themed stock)")
+
+
+def test_low_throughput_twin_enough_posts(env):
+    recent = [{"at": at(h, 0, day=d), "event": "posted", "draft_id": f"r{d}{h}"} for d in (21, 22, 23) for h in (8, 12)]   # 2/day x 3 = 6
+    env.set_ledger(_established(recent + [{"at": at(9, 30, day=23), "event": "drafted", "draft_id": "n", "month": "2026-10"}]))
+    assert "low_throughput" not in env.kinds()                      # 6 / 3 = 2.0 per day, at or above the 1.5 floor
+
+
+def test_low_throughput_twin_needs_history_before_the_window(env):
+    env.set_ledger([{"at": at(12, 0, day=21), "event": "posted", "draft_id": "r1"},   # one recent post, nothing before the window
+                    {"at": at(9, 0, day=23), "event": "drafted", "draft_id": "n", "month": "2026-10"}])
+    assert "low_throughput" not in env.kinds()                      # a fresh or long-idle install is not "declining"
+
+
+def test_low_throughput_twin_paused(env):
+    env.set_ledger(_established([{"at": at(12, 0, day=21), "event": "posted", "draft_id": "r1"},
+                                 {"at": at(9, 0, day=23), "event": "drafted", "draft_id": "n", "month": "2026-10"}]))
+    env.pause.write_text("stop", encoding="utf-8")
+    assert "low_throughput" not in env.kinds()                      # a deliberate pause explains the quiet
+
+
+def test_low_throughput_floor_is_one_point_five_per_day(env):
+    four = [{"at": at(h, 0, day=d), "event": "posted", "draft_id": f"r{d}{h}"} for (d, h) in [(21, 8), (21, 12), (22, 8), (23, 8)]]
+    env.set_ledger(_established(four + [{"at": at(10, 0, day=23), "event": "drafted", "draft_id": "n", "month": "2026-10"}]))
+    assert "low_throughput" in env.kinds()                          # 4 / 3 = 1.33 per day, under 1.5
+    env.set_ledger(_established(four + [{"at": at(12, 0, day=22), "event": "posted", "draft_id": "extra"},
+                                        {"at": at(10, 0, day=23), "event": "drafted", "draft_id": "n", "month": "2026-10"}]))
+    assert "low_throughput" not in env.kinds()                      # 5 / 3 = 1.67 per day, clear of the floor
+
+
+def test_low_throughput_ignores_manual_posts(env):
+    env.set_audit([*YESTERDAY, {"at": at(12, 0, day=22), "event": "posted", "draft_id": "m1", "manual": True},
+                   {"at": at(13, 0, day=22), "event": "posted", "draft_id": "m2", "manual": True}])
+    env.set_ledger(_established([{"at": at(12, 0, day=22), "event": "posted", "draft_id": "m1"},   # same posts, now manual
+                                 {"at": at(13, 0, day=22), "event": "posted", "draft_id": "m2"},
+                                 {"at": at(9, 0, day=23), "event": "drafted", "draft_id": "n", "month": "2026-10"}]))
+    assert "low_throughput" in env.kinds()                          # 0 scheduled in the window: a manual burst must not hide a starved scheduler
 
 
 def test_disk_edges_and_levels(env):
@@ -644,7 +718,7 @@ Changes since yesterday:
 
 ## Next three days
 
-- 2026-10-24 Sat: Wildflower Saturday (draft 2026-10-24-wildflower-saturday: drafted)
+- 2026-10-24 Sat: Spider Saturday (draft 2026-10-24-wildflower-saturday: drafted)
 - 2026-10-25 Sun: Slime Mold Sunday (no draft yet)
 - 2026-10-26 Mon: Mushroom Monday (no draft yet)
 

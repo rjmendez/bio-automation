@@ -139,6 +139,8 @@ SOCIAL_AUTO_APPROVE = env("BIO_SOCIAL_AUTO_APPROVE", "1").strip().lower() not in
 SOCIAL_THEMES = env("BIO_SOCIAL_THEMES", "1").strip().lower() not in ("", "0", "false", "no")
 SOCIAL_THEMES_FILE = env_path("BIO_SOCIAL_THEMES_FILE", SOCIAL_DIR / "themes.toml")             # the owner's calendar; built-in defaults without it
 SOCIAL_THEME_DAYS_AHEAD = int(env("BIO_SOCIAL_THEME_DAYS_AHEAD", 7))                              # social-draft prepares the themed posts of the next N days
+SOCIAL_THEMED_PER_DAY = int(env("BIO_SOCIAL_THEMED_PER_DAY", 2))                                  # themed posts drafted per day (weekdays now carry two themes);
+# post_next posts them themed-first up to daily_cap, so singles fill only the slots themed posts leave. Owner 2026-12-08: themed-first, keep volume.
 OBS_TAXONOMY_FILE = env_path("BIO_OBS_TAXONOMY_FILE", CACHE_DIR / "state" / "obs_taxonomy.json")   # observation id -> taxon + lineage (iNat, cached)
 INAT_BEST_PHOTO_DIR = env_path("BIO_INAT_BEST_PHOTO_DIR", PHOTOS_CACHE / "inat_best")                 # the best size of an iNat photo, fetched when a draft needs it
 INAT_SNAPSHOT = env_path("BIO_INAT_SNAPSHOT", CACHE_DIR / "inat_observations.json")   # all of the owner's iNat observations (photo ids included)
@@ -162,7 +164,14 @@ SOCIAL_RESTORE_CHECK_MARKER = env_path("BIO_SOCIAL_RESTORE_CHECK_MARKER", CACHE_
 QDRANT_SYNC_MARKER = env_path("BIO_QDRANT_SYNC_MARKER", CACHE_DIR / "state" / "qdrant_sync_marker.json")   # when each Qdrant sync last wrote successfully
 QDRANT_STALE_DAYS = float(env("BIO_QDRANT_STALE_DAYS", 3))                                         # social-selfcheck and social-alerts warn when a sync is older than this
 SOCIAL_ENGAGEMENT_LOG = env_path("BIO_SOCIAL_ENGAGEMENT_LOG", CACHE_DIR / "state" / "social_engagement.jsonl")
+# Staleness watchdog (social_staleness): warn when a critical stage's last SUCCESS is older than its SLA, in days. These catch a stage that
+# silently stopped producing (a dropped scheduled trigger, a crash), which the rate/volume alarms and the slot/queue alarms do not. Qdrant
+# freshness is the fourth such stage, already watched by QDRANT_STALE_DAYS above.
+SOCIAL_ENGAGEMENT_STALE_DAYS = float(env("BIO_SOCIAL_ENGAGEMENT_STALE_DAYS", 3))                   # no engagement snapshot written in this many days
+SOCIAL_DRAFT_STALE_DAYS = float(env("BIO_SOCIAL_DRAFT_STALE_DAYS", 3))                             # no new draft produced in this many days
+SOCIAL_POST_STALE_DAYS = float(env("BIO_SOCIAL_POST_STALE_DAYS", 2))                               # no scheduled post sent in this many days (not checked while posting is paused)
 SOCIAL_SLOTS = env("BIO_SOCIAL_SLOTS", "08:00,12:00,20:00")                                        # the scheduled run times (local), for slot-aware rules
+SOCIAL_MIN_POSTS_PER_DAY = float(env("BIO_SOCIAL_MIN_POSTS_PER_DAY", 1.5))                          # social-alerts warns (low_throughput) when scheduled posts over the trailing window fall below this/day: a slow decline the per-slot alerts miss. Below the ~2 themed/day floor = the drafter is starved, not just a quiet slot.
 # app.bsky.embed.images allows 2,000,000 B per image (formerly 1 MB); the official app compresses post images to the same pair
 # (social-app src/lib/constants.ts IMAGE_SIZE_CONFIG_POSTS: maxDimension 4000, maxSize 2000000)
 BSKY_IMAGE_MAX_BYTES = int(env("BIO_BSKY_IMAGE_MAX_BYTES", 2_000_000))
@@ -211,6 +220,14 @@ BSKY_AUDIT_APPVIEW = env("BIO_BSKY_AUDIT_APPVIEW", "https://api.bsky.app")      
 PLC_URL = env("BIO_PLC_URL", "https://plc.directory")
 MODEL_POOL_FILE = env_path("BIO_MODEL_POOL", HOME / ".loci" / "backends.toml")
 VISION_IMAGE_EDGE = int(env("BIO_VISION_IMAGE_EDGE", 1024))       # long edge of the copy the vision model sees
+VISION_NUM_CTX = int(env("BIO_VISION_NUM_CTX", 4096))             # context the vision model is asked to allocate: bounds its KV cache so the
+# model loads beside a resident text model instead of stalling. Left unset, Ollama reserves the model's full context (32k) x OLLAMA_NUM_PARALLEL,
+# which does not fit on the GPU next to the pinned gen model, so the load hangs to the request timeout. One image + a short alt-text prompt and
+# answer need far less; 4096 is ample.
+VISION_GPU_WAIT_S = env_float("BIO_VISION_GPU_WAIT_S", 600)      # how long a drafting run waits for the vision model to land wholly on the GPU
+# before it refuses. The GPUs are shared with other Ollama instances (a governor's resident models can fill them), so a slot may be busy for a
+# while; drafting is a scheduled batch, so waiting for a slot beats failing the run. CPU inference is never accepted, however long the wait.
+VISION_GPU_POLL_S = env_float("BIO_VISION_GPU_POLL_S", 6)        # how often, during that wait, it retries the load and re-checks placement
 
 # --- disk guard (disk_guard.py): workers PAUSE (poll, audit, resume) instead of failing mid-write when a drive drops under its floor
 DISK_GUARD_SYSTEM_MIN_GB = env_float("BIO_DISK_GUARD_SYSTEM_MIN_GB", 15)    # the system drive (C:)

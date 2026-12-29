@@ -550,40 +550,60 @@ class TestRetention:
 
 
 class TestDailyBackupHook:
+    @pytest.fixture(autouse=True)
+    def _frozen_clock(self, monkeypatch):
+        """Pin the wall clock so the backup folder names are deterministic. The hook stamps the backup with ctx["today"] (daily_backup), so the
+        once-a-day guard is correct on any machine regardless of this clock; freezing it only fixes the time-of-day half of the folder name."""
+        now = dt.datetime(2026, 10, 21, 12, 0, tzinfo=settings.LOCAL_TZ)
+        monkeypatch.setattr(social_state, "_now", lambda: now)
+        self.now, self.today = now, now.date()
+
     def ctx(self, day):
         return {"drafts_dir": Path("."), "ledger": Ledger(settings.SOCIAL_LEDGER), "rules": rules_with(), "today": day}
 
     def test_the_first_run_of_a_day_makes_a_backup_and_the_second_does_not(self):
         seed_files()
-        day = dt.date.today()
+        day = self.today
         social_state.daily_backup(self.ctx(day))
         assert len(social_state.backups()) == 1
         social_state.daily_backup(self.ctx(day))
         assert len(social_state.backups()) == 1
         assert [r["event"] for r in logged()] == ["backup_made"]
 
+    def test_the_backup_is_stamped_with_the_run_date_not_the_wall_clock(self):
+        """The once-a-day guard holds even when ctx["today"] is a different calendar day from the machine clock (a --date run, a midnight
+        rollover): the backup carries the run's date, so the second run of that date finds it and does not back up again."""
+        seed_files()
+        run_day = dt.date(2020, 1, 1)                               # far from the frozen wall clock (2026-10-21), as a --date run would be
+        social_state.daily_backup(self.ctx(run_day))
+        social_state.daily_backup(self.ctx(run_day))
+        folders = social_state.backups()
+        assert len(folders) == 1
+        assert folders[0].name.startswith("20200101-")             # the run date, not the wall-clock 20261021
+        assert [r["event"] for r in logged()] == ["backup_made"]
+
     def test_a_backup_from_yesterday_does_not_count(self):
         seed_files()
-        social_state.make_backup(now=dt.datetime.now(settings.LOCAL_TZ) - dt.timedelta(days=1))
-        social_state.daily_backup(self.ctx(dt.date.today()))
+        social_state.make_backup(now=self.now - dt.timedelta(days=1))
+        social_state.daily_backup(self.ctx(self.today))
         assert len(social_state.backups()) == 2
 
     def test_the_hook_backs_up_the_ledger_of_the_context(self, tmp_path):
         seed_files()
         other = write_lines(tmp_path / "elsewhere.jsonl", [rec("drafted", "zz")])
-        ctx = {**self.ctx(dt.date.today()), "ledger": Ledger(other)}
+        ctx = {**self.ctx(self.today), "ledger": Ledger(other)}
         social_state.daily_backup(ctx)
         (folder,) = social_state.backups()
         assert (folder / "ledger.jsonl").read_bytes() == other.read_bytes()
 
     def test_a_failing_backup_is_audited_and_does_not_raise(self):
-        social_state.daily_backup(self.ctx(dt.date.today()))              # no files exist at all
+        social_state.daily_backup(self.ctx(self.today))              # no files exist at all
         assert [r["event"] for r in logged()] == ["backup_failed"]
 
     def test_it_runs_through_the_maintenance_stage_only_while_the_rule_is_on(self):
         seed_files()
         social_state.register_hooks()
-        ctx = self.ctx(dt.date.today())
+        ctx = self.ctx(self.today)
         social_hooks.run("maintenance", ctx, rules=rules_with(ledger_integrity=False), audit=Audit())
         assert social_state.backups() == []
         social_hooks.run("maintenance", ctx, rules=rules_with(), audit=Audit())
@@ -591,6 +611,19 @@ class TestDailyBackupHook:
 
 
 class TestRestoreCheckHook:
+    @pytest.fixture(autouse=True)
+    def _frozen_clock(self, monkeypatch):
+        """Pin the wall clock so the restore-check timestamps are deterministic (social_state._now for the staleness age, and sync_marker.record's
+        default for any marker this test writes directly). The hook stamps the marker with ctx["today"] (restore_check_maintenance), so the once-a-day
+        guard is correct on any machine regardless of these clocks; freezing them only fixes the time-of-day half of the stamps."""
+        from bio_automation import sync_marker
+
+        now = dt.datetime(2026, 10, 21, 12, 0, tzinfo=settings.LOCAL_TZ)
+        monkeypatch.setattr(social_state, "_now", lambda: now)
+        real_record = sync_marker.record
+        monkeypatch.setattr(sync_marker, "record", lambda *a, **k: real_record(*a, **{"now": now, **k}))   # a caller's own now= still wins
+        self.now, self.today = now, now.date()
+
     def ctx(self, day):
         return {"drafts_dir": Path("."), "ledger": Ledger(settings.SOCIAL_LEDGER), "rules": rules_with(), "today": day}
 
@@ -600,7 +633,7 @@ class TestRestoreCheckHook:
 
     def test_the_first_run_of_a_day_checks_and_the_second_does_not(self):
         seed_files()
-        day = dt.date.today()
+        day = self.today
         social_state.make_backup(now=dt.datetime.combine(day, dt.time(1), settings.LOCAL_TZ))   # fresh enough: not stale
         social_state.restore_check_maintenance(self.ctx(day))
         assert [r["event"] for r in logged() if r["event"].startswith("restore_check")] == ["restore_check"]
@@ -608,11 +641,23 @@ class TestRestoreCheckHook:
         social_state.restore_check_maintenance(self.ctx(day))
         assert [r["event"] for r in logged() if r["event"].startswith("restore_check")] == ["restore_check"]   # still just the one run
 
+    def test_the_marker_is_stamped_with_the_run_date_not_the_wall_clock(self):
+        """The once-a-day guard holds even when ctx["today"] is a different calendar day from the machine clock (a --date run, a midnight
+        rollover): the marker carries the run's date, so the second run of that date finds it and does not check again."""
+        seed_files()
+        social_state.make_backup(now=self.now)                     # fresh (stamped at the frozen wall clock), so restore_check is ok, not stale
+        run_day = dt.date(2020, 1, 1)                              # far from the frozen wall clock (2026-10-21), as a --date run would be
+        social_state.restore_check_maintenance(self.ctx(run_day))
+        assert self.marker()["at"][:10] == "2020-01-01"           # the run date, not the wall-clock 2026-10-21
+        assert [r["event"] for r in logged() if r["event"].startswith("restore_check")] == ["restore_check"]
+        social_state.restore_check_maintenance(self.ctx(run_day))
+        assert [r["event"] for r in logged() if r["event"].startswith("restore_check")] == ["restore_check"]   # still just the one run
+
     def test_a_check_from_yesterday_runs_again_today(self):
         from bio_automation import sync_marker
 
         seed_files()
-        today = dt.date.today()
+        today = self.today
         social_state.make_backup(now=dt.datetime.combine(today, dt.time(1), settings.LOCAL_TZ))   # fresh enough: not stale
         yesterday = today - dt.timedelta(days=1)
         sync_marker.record("restore-check", {"ok": True, "name": "x"}, path=settings.SOCIAL_RESTORE_CHECK_MARKER,
@@ -621,7 +666,7 @@ class TestRestoreCheckHook:
         assert [r["event"] for r in logged() if r["event"].startswith("restore_check")] == ["restore_check"]
 
     def test_a_missing_backup_is_recorded_as_not_ok_and_still_counts_as_todays_run(self):
-        social_state.restore_check_maintenance(self.ctx(dt.date.today()))              # no backup exists at all
+        social_state.restore_check_maintenance(self.ctx(self.today))              # no backup exists at all
         assert [r["event"] for r in logged() if r["event"].startswith("restore_check")] == ["restore_check_failed"]
         assert self.marker()["ok"] is False
 
@@ -629,7 +674,7 @@ class TestRestoreCheckHook:
         seed_files()
         social_state.make_backup(now=T0)
         social_state.register_hooks()
-        ctx = self.ctx(dt.date.today())
+        ctx = self.ctx(self.today)
         social_hooks.run("maintenance", ctx, rules=rules_with(ledger_integrity=False), audit=Audit())
         assert self.marker() is None
         social_hooks.run("maintenance", ctx, rules=rules_with(), audit=Audit())

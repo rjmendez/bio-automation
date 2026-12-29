@@ -746,7 +746,7 @@ class TestPostExitCodes:
 
     def test_a_live_run_runs_the_maintenance_stage_even_when_it_ends_blocked_and_a_dry_run_does_not(self, world, monkeypatch, capsys):
         seen = []
-        social_hooks.register("m", "maintenance", lambda ctx: seen.append((ctx["drafts_dir"].name, ctx["today"] == dt.datetime.now().date())))
+        social_hooks.register("m", "maintenance", lambda ctx: seen.append((ctx["drafts_dir"].name, ctx["today"] == dt.datetime.now(social.settings.LOCAL_TZ).date())))
         social_hooks.register("pause", "pre_send", lambda ctx: Verdict("block", "paused"))
         self.main(monkeypatch, capsys)
         assert seen == []

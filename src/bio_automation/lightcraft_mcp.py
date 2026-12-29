@@ -27,7 +27,15 @@ class LightCraftLibraryError(RuntimeError):
 
 
 class LightCraftGpuError(LightCraftLibraryError):
-    """GPU rendering was asked for, but the engine is not on the GPU, or a render was redone on the CPU."""
+    """GPU rendering was asked for, but the engine is not on the GPU, or a render was redone on the CPU.
+
+    `gpu_disabled` is True when the engine's GPU is OFF (app.gpu enabled is not True): the engine is latched to the CPU and every further
+    render on it will fail, so the worker must be restarted to get a fresh engine. worker_runtime.settle reads this to force that restart even
+    when the fallback text carries no known GPU_FAULT_MARKER. A single per-render fallback with the GPU still enabled sets it False."""
+
+    def __init__(self, *args, gpu_disabled: bool = True):
+        super().__init__(*args)
+        self.gpu_disabled = gpu_disabled
 
 
 class LightCraftResetError(LightCraftLibraryError):
@@ -248,7 +256,8 @@ def render_retouched(lib, photo_id: int, out: Path, *, wait_s: float = 420, poll
                 record_event("cpu_fallback", photo_id=photo_id, library=str(getattr(lib, "library", "")), out=str(out),
                              last_fallback=fallback, enabled=after.get("enabled"), reason=after.get("reason"))
                 raise LightCraftGpuError(f"photo {photo_id}: rendered on the CPU, not the GPU (lastFallback {fallback!r}, enabled "
-                                         f"{after.get('enabled')!r}); {out} deleted, recorded in {settings.LIGHTCRAFT_EVENTS}")
+                                         f"{after.get('enabled')!r}); {out} deleted, recorded in {settings.LIGHTCRAFT_EVENTS}",
+                                         gpu_disabled=after.get("enabled") is not True)
     finally:
         if touched:
             reset_own_edit(lib, photo_id)

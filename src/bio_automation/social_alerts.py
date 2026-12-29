@@ -10,7 +10,7 @@ Alert kinds and levels (exit code: 0 none, 1 warnings, 2 errors):
            ledger_corrupt (an audit event, or unreadable lines found in the ledger file itself), prep_failed (a prep_step with ok=false),
            selfcheck_failed (a selfcheck event with level fail), expected_post_missing, run_silent, disk (C: under 15 GB)
   warning  live_recheck_unavailable (iNat could not be asked right before a send; three in one run block the send), post_blocked, hook_error, paused, backup_failed, backup_offsite_failed (the off-drive copy), restore_check_failed (social-restore-check), qdrant_sync_failed, qdrant_stale (a Qdrant sync never recorded or older than QDRANT_STALE_DAYS), withdrawal_spike (more than 3 withdrawn/would_withdraw events in 24 h),
-           draft_reject_spike (more than 10 draft_skipped by hooks in one run), low_stock, queue_empty, disk (D: under 20 GB)
+           draft_reject_spike (more than 10 draft_skipped by hooks in one run), low_stock, queue_empty, low_throughput (scheduled posts over the trailing window below SOCIAL_MIN_POSTS_PER_DAY), disk (D: under 20 GB)
 De-duplication: a key already in the alerts log less than 12 hours ago is not new. An alert that stands for ONE audit record (an event: post_failed,
 hook_error ...) is new only once, ever, so an old failure still inside the --since window is not announced again after 12 hours.
 An alert is LOGGED when it is new but NOTIFIED until a "notified" record exists for it (same windows): an alert the maintenance scan logged
@@ -19,6 +19,10 @@ The alert command gets the message as UTF-8 bytes on stdin. It runs through Pope
 a grandchild could hold), and on a timeout the whole process tree is killed. Each result is audited: alert_sent, or alert_failed with the reason.
 LOW STOCK counts posts as unclaimed matching observations in the taxonomy cache // the theme's max_photos; "unclaimed" = in no draft that is
 not withdrawn. It is an estimate: the cache holds the observations seen so far, not the gallery index.
+Staleness watchdog (social_staleness): stage_stale (warning) fires when a critical stage's last success is older than its per-stage SLA
+-- engagement refresh, drafting and scheduled posting (the last skipped while paused); qdrant freshness is the fourth such stage, already
+carried by qdrant_stale above. One alert per stale stage, once a day. It catches a stage that silently stopped, which the rate alarm and
+the slot/queue alarms miss.
 Every function takes its inputs (paths, clock, runner) as arguments; the defaults come from settings when the command runs."""
 from __future__ import annotations
 
@@ -43,6 +47,7 @@ DEDUP_WINDOW = dt.timedelta(hours=12)
 LATE_AFTER = dt.timedelta(minutes=60)          # a slot's post is missing when the slot is this old
 SILENT_AFTER = dt.timedelta(minutes=30)        # a slot's run left no trace when the slot is this old
 LOW_STOCK_POSTS = 10
+THROUGHPUT_WINDOW = dt.timedelta(days=3)        # low_throughput looks at scheduled posts over this trailing window (short enough to catch a decline in days, long enough to ride out one quiet day)
 DISK_MIN_GB = (("C:\\", settings.SOCIAL_PREP_MIN_FREE_C_GB, "error"), ("D:\\", settings.SOCIAL_PREP_MIN_FREE_D_GB, "warning"))   # the same floors social-prep pauses at
 NOTIFY_TIMEOUT_S = 30
 NOTIFY_BUDGET_S = 90                           # all the notifications of one scan together: the rest wait for the next scan (the task has a 20 minute limit)
@@ -209,6 +214,7 @@ def _load_pool(taxonomy_file: Path, themes_file, drafts: dict[str, dict]) -> tup
 def scan(now: dt.datetime, *, since: dt.timedelta = dt.timedelta(hours=24), audit_path: Path | None = None, ledger_path: Path | None = None,
          rules: Rules | None = None, slots: list[dt.time] | None = None, pause_file: Path | None = None, pause_sync_file=social_controls._SETTINGS, log_file: Path | None = None,
          taxonomy_file: Path | None = None, themes_file: Path | None = None, qdrant_marker: Path | None = None, qdrant_stale_days: float | None = None,
+         engagement_file: Path | None = None, stage_slas: dict | None = None,
          disk_free: Callable[[str], int] = lambda p: shutil.disk_usage(p).free) -> tuple[list[Alert], list[str]]:
     """(alerts, notes). Notes say what could not be checked (a missing cache, an unreadable disk); they are not alerts."""
     rules = rules or load_rules()
@@ -327,11 +333,32 @@ def scan(now: dt.datetime, *, since: dt.timedelta = dt.timedelta(hours=24), audi
     if not any(d.get("state") in ("drafted", "approved") for d in drafts.values()):
         add(Alert(f"queue_empty:{today.isoformat()}", "queue_empty", "warning", "no drafted or approved draft is left to post"))
 
+    # a slow decline the per-slot alarms miss: scheduled posts over the trailing window have fallen to a trickle. queue_empty fires only at zero drafts
+    # and expected_post_missing only when a draft is waiting, so neither catches posting quietly thinning while the drafter barely keeps one draft ahead.
+    posted = [t for r in ledger if r.get("event") == "posted" and r.get("draft_id") not in manual_ids
+              and (t := parse_time(r.get("at"), tz)) is not None]
+    window_start = now - THROUGHPUT_WINDOW
+    if any(t < window_start for t in posted):                          # only once the pipeline has posted for at least a window: no false alarm on a fresh or long-paused install
+        recent = sum(1 for t in posted if window_start <= t <= now)
+        per_day = recent / THROUGHPUT_WINDOW.days
+        if not paused and per_day < settings.SOCIAL_MIN_POSTS_PER_DAY:
+            add(Alert(f"low_throughput:{today.isoformat()}", "low_throughput", "warning",
+                      f"{recent} scheduled post(s) in the last {THROUGHPUT_WINDOW.days} days ({per_day:.1f}/day), under the {settings.SOCIAL_MIN_POSTS_PER_DAY:g}/day floor: "
+                      "the drafter is not keeping up (check social-prep and the themed stock)"))
+
     # 4b. the Qdrant indexes: a sync that never ran or has not written for days leaves search answering from old data
     from . import sync_marker
 
     for name, message in sync_marker.stale(now, path=qdrant_marker, max_days=qdrant_stale_days):
         add(Alert(f"qdrant_stale:{name}:{today.isoformat()}", "qdrant_stale", "warning", message))
+
+    # 4c. staleness watchdog: a critical stage whose last success has aged past its SLA (engagement refresh, drafting, scheduled posting).
+    # Complements the qdrant_stale check above (the fourth such stage) and the rate alarms: this catches a stage that stopped producing at all.
+    from . import social_engagement, social_staleness
+
+    snaps = social_engagement.read_snapshots(engagement_file or settings.SOCIAL_ENGAGEMENT_LOG)
+    for s in social_staleness.stale_stages(now, ledger=ledger, engagement_snaps=snaps, manual_ids=manual_ids, paused=paused, slas=stage_slas):
+        add(Alert(f"stage_stale:{s.stage}:{today.isoformat()}", "stage_stale", "warning", s.message))
 
     # 5. disks
     for root, gb, level in DISK_MIN_GB:

@@ -277,17 +277,17 @@ class TestDefaultGetRetries:
 
 class TestFetchTaxonLineage:
     PAYLOAD = {"results": [{"id": 48707, "ancestors": [
-        {"rank": "kingdom", "name": "Fungi", "preferred_common_name": "Fungi Including Lichens"},
-        {"rank": "order", "name": "Gomphales"},
-        {"rank": "family", "name": "Gomphaceae", "preferred_common_name": None},
-        {"rank": "genus", "name": None}]}]}
+        {"id": 47170, "rank": "kingdom", "name": "Fungi", "preferred_common_name": "Fungi Including Lichens"},
+        {"id": 51280, "rank": "order", "name": "Gomphales"},
+        {"id": 48250, "rank": "family", "name": "Gomphaceae", "preferred_common_name": None},
+        {"id": 999, "rank": "genus", "name": None}]}]}
 
     def test_returns_ancestors_root_first_with_common_names(self):
         get_fn = RecordingGet(payload=self.PAYLOAD)
         out = fetch_taxon_lineage(48707, get_fn=get_fn, rate_limiter=RateLimiter(min_interval=0))
-        assert out == [{"rank": "kingdom", "name": "Fungi", "common_name": "Fungi Including Lichens"},
-                       {"rank": "order", "name": "Gomphales", "common_name": None},
-                       {"rank": "family", "name": "Gomphaceae", "common_name": None}]                  # the nameless entry is dropped
+        assert out == [{"id": 47170, "rank": "kingdom", "name": "Fungi", "common_name": "Fungi Including Lichens"},
+                       {"id": 51280, "rank": "order", "name": "Gomphales", "common_name": None},
+                       {"id": 48250, "rank": "family", "name": "Gomphaceae", "common_name": None}]      # the nameless entry (id 999) is dropped
         assert [c["url"] for c in get_fn.calls] == ["https://api.inaturalist.org/v1/taxa/48707"]
 
     def test_unknown_taxon_raises_not_found(self):
@@ -305,7 +305,7 @@ class TestFetchObservationWithLineage:
         def get(url, ua):
             calls.append(url)
             if "/taxa/" in url:
-                return {"results": [{"ancestors": [{"rank": "family", "name": "Fam", "preferred_common_name": "Fams"}]}]}
+                return {"results": [{"ancestors": [{"id": 324, "rank": "family", "name": "Fam", "preferred_common_name": "Fams"}]}]}
             return {"results": [RAW_OBSERVATION]}
 
         return get, calls
@@ -313,7 +313,7 @@ class TestFetchObservationWithLineage:
     def test_lineage_is_stored_under_the_taxon_with_one_extra_request(self):
         get, calls = self.getter()
         out = fetch_inat_observation(123456, get_fn=get, rate_limiter=RateLimiter(min_interval=0), with_lineage=True)
-        assert out["taxon"]["lineage"] == [{"rank": "family", "name": "Fam", "common_name": "Fams"}]
+        assert out["taxon"]["lineage"] == [{"id": 324, "rank": "family", "name": "Fam", "common_name": "Fams"}]
         assert calls == ["https://api.inaturalist.org/v1/observations/123456", f"https://api.inaturalist.org/v1/taxa/{out['taxon']['id']}"]
 
     def test_default_makes_no_taxon_request_and_stores_no_lineage(self):
@@ -532,13 +532,13 @@ class TestFetchInatObservations:
     def test_lineage_is_fetched_once_per_uncached_taxon_and_stored_in_the_cache(self):
         from inat_client import fetch_inat_observations
 
-        taxa = {"results": [{"id": 48484, "ancestors": [{"rank": "family", "name": "Fam", "preferred_common_name": "Fams"}]}]}
+        taxa = {"results": [{"id": 48484, "ancestors": [{"id": 324, "rank": "family", "name": "Fam", "preferred_common_name": "Fams"}]}]}
         get, calls = self.getter(obs_payload(1, 2), taxa)
         cache = {}
         out = fetch_inat_observations([1, 2], get_fn=get, rate_limiter=RateLimiter(0), with_lineage=True, lineage_cache=cache)
         assert calls[1:] == ["https://api.inaturalist.org/v1/taxa/48484"]
-        assert out[1]["taxon"]["lineage"] == out[2]["taxon"]["lineage"] == [{"rank": "family", "name": "Fam", "common_name": "Fams"}]
-        assert cache == {48484: [{"rank": "family", "name": "Fam", "common_name": "Fams"}]}
+        assert out[1]["taxon"]["lineage"] == out[2]["taxon"]["lineage"] == [{"id": 324, "rank": "family", "name": "Fam", "common_name": "Fams"}]
+        assert cache == {48484: [{"id": 324, "rank": "family", "name": "Fam", "common_name": "Fams"}]}
 
     def test_a_cached_taxon_is_not_requested_again(self):
         from inat_client import fetch_inat_observations

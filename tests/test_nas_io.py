@@ -625,24 +625,30 @@ class TestRawCacheGate:
         assert gate.events == []
 
 
+ROUNDS = 40                                                               # acquire/release rounds each worker runs; fixed, so load changes speed not round count
+
+
 def test_three_processes_never_hold_more_than_the_slots_and_tag_waits_less_than_render(tmp_path):
-    """One tag and two render readers loop acquire() for 10 s against one gate file with 2 slots, each holding 50 ms."""
+    """One tag and two render readers each run ROUNDS acquire() rounds against one gate file with 2 slots, holding 50 ms each. Three readers
+    for two slots means one is always queued while all three run, so the slot cap (never more than 2 held) and the priority ordering (the
+    higher-priority tag reader waits less than the render readers) are exercised under real contention -- and, because the round count is fixed
+    rather than a wall-clock window, both invariants are measured over the same rounds every run, with no flaky dependence on throughput."""
     db = tmp_path / "gate.sqlite3"
     env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(Path(nas_io.__file__).parent.parent), os.environ.get("PYTHONPATH", "")])}
     outs, procs = {}, []
     for name, stage in (("tag", "tag"), ("render1", "render"), ("render2", "render")):
         outs[name] = tmp_path / f"{name}.json"
-        procs.append(subprocess.Popen([sys.executable, str(WORKER), str(db), stage, "10", "0.05", str(outs[name])], env=env))
+        procs.append(subprocess.Popen([sys.executable, str(WORKER), str(db), stage, str(ROUNDS), "0.05", str(outs[name])], env=env))
     for p in procs:
         assert p.wait(timeout=120) == 0
     records = {name: json.loads(path.read_text(encoding="utf-8")) for name, path in outs.items()}
-    assert min(len(r) for r in records.values()) >= 20                    # every process really competed
+    assert {name: len(r) for name, r in records.items()} == {"tag": ROUNDS, "render1": ROUNDS, "render2": ROUNDS}   # every round of every process ran
     edges = sorted([(r["enter"], 1) for rs in records.values() for r in rs] + [(r["exit"], -1) for rs in records.values() for r in rs])
     held = peak = 0
     for _, delta in edges:                                                # sorted: an exit sorts before an enter at the same instant
         held += delta
         peak = max(peak, held)
-    assert peak == 2
+    assert peak == 2                                                      # both slots held at once (contention happened), never a third
     mean = lambda rs: sum(r["wait"] for r in rs) / len(rs)                # noqa: E731
     render = records["render1"] + records["render2"]
-    assert mean(records["tag"]) < mean(render)
+    assert mean(records["tag"]) < mean(render)                           # the higher-priority tag reader is served ahead of the render readers

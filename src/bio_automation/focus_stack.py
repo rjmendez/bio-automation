@@ -56,9 +56,24 @@ and deliberately dropping the parts that do not:
   string here -- this module builds its own argv from scratch -- so it is
   passed to subprocess.Popen as a plain list (shell=False, the default),
   which needs no hand-rolled quoting at all.
+- The frames are NOT splatted onto the command line as their own
+  (arbitrarily long) cache paths. focus-stack takes every frame as a
+  positional argument and has no response-file or stdin way to receive the
+  list (confirmed from its source: get_filenames() reads only argv), and a
+  focus stack must be handed all its frames in one process -- splitting them
+  across runs would merge different subsets, not one stack, so chunking is
+  not an option the way it is for the independent-per-file exiftool reads in
+  qdrant_obs.py. A deep macro stack (100-300 frames) of long on-disk cache
+  paths would push the command line past Windows' ~32 KiB CreateProcess limit
+  and raise FileNotFoundError [WinError 206] (the same failure PR #47 fixed for
+  exiftool). Instead the binary is run from a scratch dir of short,
+  sequentially named hard links to the frames (see _staged_short_links), so
+  the command line grows only with the frame count's digit width, never with
+  the source path lengths.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import subprocess
@@ -80,9 +95,59 @@ DEFAULT_BINARY = Path(
 
 OUTPUT_NAME = "FS-OutputImage.tiff"
 
+# Scratch subdirectory (inside the frames folder, so it is guaranteed to share
+# the folder's volume and hard links always work) that holds the short-named
+# links the binary is actually pointed at. See _staged_short_links.
+LINK_DIR_NAME = ".fs-links"
+
 
 class FocusStackError(RuntimeError):
     """Raised when a focus-stack batch run fails, times out, or produces no output."""
+
+
+def _link_or_copy(src: Path, dst: Path) -> None:
+    """Hard-link *src* to *dst*; copy as a fallback when the filesystem cannot
+    hard-link (e.g. *src* and *dst* ended up on different volumes).
+
+    A hard link is near-free and needs no privilege on one volume, which is why
+    the scratch dir is kept inside the frames folder -- a copy would duplicate a
+    full-resolution frame on disk, so it is only the last resort.
+    """
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+@contextlib.contextmanager
+def _staged_short_links(images: list[Path], folder: Path):
+    """Yield ``(workdir, names)``: a scratch dir inside *folder* holding one
+    short, sequentially named link per frame, in *images* order.
+
+    The binary is then run with ``cwd=workdir`` and handed *names* (``"0.tif"``,
+    ``"1.tif"``, ...) rather than the frames' own long cache paths, so the
+    command line grows only with the frame count's digit width -- bounding it
+    well under Windows' ~32 KiB CreateProcess limit regardless of how deep the
+    stack is or how long the source paths are (see the module docstring for why
+    this, not chunking, is the fix).
+
+    The names preserve each source's suffix because the extension is part of the
+    exact behavior the caller depends on. The scratch dir is removed on exit,
+    and any leftover from a crashed prior run is removed on entry.
+    """
+    workdir = folder / LINK_DIR_NAME
+    shutil.rmtree(workdir, ignore_errors=True)
+    workdir.mkdir()
+    try:
+        width = len(str(len(images) - 1))  # digits for the largest index
+        names: list[str] = []
+        for i, src in enumerate(images):
+            name = f"{i:0{width}d}{src.suffix}"
+            _link_or_copy(src, workdir / name)
+            names.append(name)
+        yield workdir, names
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 def _discover_input_images(folder: Path, output_name: str) -> list[Path]:
@@ -143,20 +208,22 @@ def run_focus_stack(folder: Path, output_name: str = OUTPUT_NAME,
         raise FocusStackError(f"No input images found to stack in {folder}")
 
     output_path = folder / output_name
-    cmd = [str(binary_path), *[str(p) for p in images], f"--output={output_path}"]
-    if extra_args:
-        cmd.extend(extra_args)
+    with _staged_short_links(images, folder) as (workdir, link_names):
+        cmd = [str(binary_path), *link_names, f"--output={output_path}"]
+        if extra_args:
+            cmd.extend(extra_args)
 
-    proc = popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    try:
-        output_text, _ = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.communicate()
-        raise FocusStackError(f"focus-stack timed out after {timeout}s on {folder}")
+        proc = popen(cmd, cwd=str(workdir),
+                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            output_text, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise FocusStackError(f"focus-stack timed out after {timeout}s on {folder}")
 
-    if proc.returncode != 0:
-        raise FocusStackError(f"focus-stack exited {proc.returncode} on {folder}:\n{output_text}")
+        if proc.returncode != 0:
+            raise FocusStackError(f"focus-stack exited {proc.returncode} on {folder}:\n{output_text}")
 
     if not output_path.exists():
         raise FocusStackError(f"focus-stack finished but did not write {output_path}")

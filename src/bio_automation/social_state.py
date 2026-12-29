@@ -455,13 +455,17 @@ def make_backup(root: Path | None = None, *, sources: dict[str, Path] | None = N
 
 
 def daily_backup(ctx: dict) -> None:
-    """maintenance, rule ledger_integrity: one backup a day (none when one already exists for today)."""
+    """maintenance, rule ledger_integrity: one backup a day (none when one already exists for today).
+
+    The guard looks for a backup whose folder name starts with ctx["today"], so the new backup is stamped with that same date -- not a fresh
+    wall clock, which can fall on a different calendar day (a --date run, a near-midnight rollover) and name the folder so the next run's guard
+    misses it and backs up again. Time-of-day stays wall-clock for the folder's ordering/uniqueness; only the date is pinned to the run."""
     root = Path(settings.SOCIAL_BACKUP_DIR)
-    today = ctx["today"].strftime("%Y%m%d")
-    if any(f.name.startswith(today) for f in backups(root)):
+    now = dt.datetime.combine(ctx["today"], _now().timetz())
+    if any(f.name.startswith(now.strftime("%Y%m%d")) for f in backups(root)):
         return None
     try:
-        make_backup(root, sources=backup_sources(ctx["ledger"].path))
+        make_backup(root, sources=backup_sources(ctx["ledger"].path), now=now)
     except SocialError:
         pass                                                   # already audited as backup_failed
     return None
@@ -757,7 +761,10 @@ def restore_check_maintenance(ctx: dict) -> None:
     if last_at[:10] == ctx["today"].isoformat():
         return None
     result = restore_check()
-    sync_marker.record("restore-check", {"ok": result["ok"], "name": result["name"]}, path=marker_path)
+    # Stamp the marker with the run's date (ctx["today"]), the same date the guard above compares it to. A fresh wall clock could land on a
+    # different calendar day (a --date run, a near-midnight rollover), so the next run's guard would miss its own marker and check again.
+    sync_marker.record("restore-check", {"ok": result["ok"], "name": result["name"]}, path=marker_path,
+                       now=dt.datetime.combine(ctx["today"], _now().timetz()))
     return None
 
 

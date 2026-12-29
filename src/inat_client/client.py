@@ -280,7 +280,8 @@ def _reshape(observation: dict, requested_id: int) -> dict:
 def fetch_taxon_lineage(taxon_id: int, *, get_fn: Callable[[str, str], dict] | None = None, user_agent: str | None = None,
                         rate_limiter: RateLimiter | None = None) -> list[dict]:
     """The taxonomic ancestors of a taxon, root first, from the public iNaturalist v1 API (``{INAT_API_BASE}/taxa/{id}``, read-only):
-    [{"rank": "family", "name": "Gomphaceae", "common_name": None | "..."}, ...]. The taxon itself is not included.
+    [{"id": 47169, "rank": "family", "name": "Gomphaceae", "common_name": None | "..."}, ...]. The taxon itself is not included.
+    Each ancestor's own id is kept so a caller can pair id to rank/name exactly, without guessing from a separate ancestor_ids list.
     Raises InatNotFoundError when the taxon does not exist and InatApiError for any other non-2xx response."""
     get_fn = get_fn or default_get
     limiter = rate_limiter if rate_limiter is not None else _default_rate_limiter
@@ -289,7 +290,7 @@ def fetch_taxon_lineage(taxon_id: int, *, get_fn: Callable[[str, str], dict] | N
     results = payload.get("results") or []
     if not results:
         raise InatNotFoundError(f"taxon {taxon_id}: no results in API response")
-    return [{"rank": a.get("rank"), "name": a.get("name"), "common_name": a.get("preferred_common_name")}
+    return [{"id": a.get("id"), "rank": a.get("rank"), "name": a.get("name"), "common_name": a.get("preferred_common_name")}
             for a in (results[0].get("ancestors") or []) if a.get("name")]
 
 
@@ -354,7 +355,7 @@ def fetch_taxon_lineages(taxon_ids, *, get_fn: Callable[[str, str], dict] | None
         payload = get_fn(f"{INAT_API_BASE}/taxa/{','.join(map(str, chunk))}", user_agent or USER_AGENT_DEFAULT)
         for t in payload.get("results") or []:
             if t.get("id") in chunk:
-                out[t["id"]] = [{"rank": a.get("rank"), "name": a.get("name"), "common_name": a.get("preferred_common_name")}
+                out[t["id"]] = [{"id": a.get("id"), "rank": a.get("rank"), "name": a.get("name"), "common_name": a.get("preferred_common_name")}
                                 for a in (t.get("ancestors") or []) if a.get("name")]
     return out
 

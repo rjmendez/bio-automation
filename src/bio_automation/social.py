@@ -82,6 +82,11 @@ class VisionError(SocialError):
     """The local vision model is missing, failed, or did not run fully on the GPU."""
 
 
+class GpuBusyError(VisionError):
+    """The vision model could not get a GPU slot within the wait: the shared GPUs are held by other work. Not a fault of the drafter -- the
+    caller may defer and try again next run rather than fail. (CPU inference is still never done.)"""
+
+
 class SkipObservation(SocialError):
     """This observation cannot be posted (casual, deleted, no taxon); the next candidate is tried."""
 
@@ -667,22 +672,55 @@ def vision_model(*, api: Callable = _ollama, pool_file: Path | None = None) -> s
     return pool_model("vision", settings.VISION_MODEL_ENV, api=api, pool_file=pool_file)
 
 
-def _require_gpu(model: str, api: Callable) -> None:
+def _require_gpu(model: str, api: Callable, *, error: type[VisionError] = VisionError) -> None:
+    """Raise `error` unless Ollama holds `model` wholly on the GPU; CPU inference is never accepted. A caller that can defer
+    and retry (the drafter, when the shared GPUs are busy) passes error=GpuBusyError, so it can tell contention from a real fault."""
     loaded = {m["name"]: m for m in api("/api/ps").get("models", [])}
     m = loaded.get(model)
     if m is None or m.get("size_vram", 0) < m.get("size", 0):
-        raise VisionError(f"{model} is not fully on the GPU (loaded: {m and (m.get('size_vram'), m.get('size'))}); refusing CPU inference")
+        raise error(f"{model} is not fully on the GPU (loaded: {m and (m.get('size_vram'), m.get('size'))}); refusing CPU inference")
+
+
+def _loaded_model(model: str, api: Callable) -> dict | None:
+    """Ollama's /api/ps entry for `model`, or None when it is not loaded; surfaces `api`'s own error (e.g. VisionError) if Ollama is unreachable."""
+    return {m["name"]: m for m in api("/api/ps").get("models", [])}.get(model)
+
+
+def _fully_on_gpu(m: dict | None) -> bool:
+    """True when ps entry `m` is a loaded model held wholly in GPU memory (nothing left in system RAM)."""
+    return m is not None and m.get("size", 0) > 0 and m.get("size_vram", 0) >= m["size"]
+
+
+def _ensure_on_gpu(model: str, api: Callable = _ollama, *, wait_s: float | None = None, poll_s: float | None = None,
+                   sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic) -> None:
+    """Block until Ollama holds `model` wholly on the GPU, (re)loading it as needed, then return; raise GpuBusyError if it is not on the GPU
+    within `wait_s`. The GPUs are shared with other Ollama instances, so a slot can be busy for a while and this rides out that contention.
+    CPU inference is never accepted: a model that will not fit on the GPU in time raises instead (the caller may defer and retry next run).
+    `wait_s`/`poll_s` default to settings; `sleep`/`clock` are injected in tests so they need not pass real time."""
+    wait_s = settings.VISION_GPU_WAIT_S if wait_s is None else wait_s
+    poll_s = settings.VISION_GPU_POLL_S if poll_s is None else poll_s
+    deadline = clock() + wait_s
+    m = _loaded_model(model, api)
+    while not _fully_on_gpu(m):
+        if clock() >= deadline:
+            raise GpuBusyError(f"{model} is not fully on the GPU after {wait_s:.0f}s (loaded: {m and (m.get('size_vram'), m.get('size'))}); the shared GPUs stayed busy")
+        if m is not None:                                          # a partial (CPU) copy holds the name: drop it so the reload can land on the GPU once a slot frees
+            api("/api/generate", {"model": model, "keep_alive": 0})
+        sleep(poll_s)
+        api("/api/generate", {"model": model, "keep_alive": "10m", "options": {"num_ctx": settings.VISION_NUM_CTX}})   # empty prompt = load only
+        m = _loaded_model(model, api)
 
 
 def embedder(*, api: Callable = _ollama, pool_file: Path | None = None) -> tuple[str, Callable[[list[str]], list[list[float]]]]:
-    """(model, embed(texts) -> vectors) with the pool's "embed" model on Ollama; GPU only, like the vision model."""
+    """(model, embed(texts) -> vectors) with the pool's "embed" model on Ollama; GPU only, like the vision model. embed() raises
+    GpuBusyError if the model is not wholly on the GPU (the shared GPUs are busy), so the drafter defers rather than fails that run."""
     model = pool_model("embed", settings.EMBED_MODEL_ENV, api=api, pool_file=pool_file)
 
     def embed(texts: list[str]) -> list[list[float]]:
         out = []
         for i in range(0, len(texts), EMBED_BATCH):   # one request with all 275 alt texts failed every time (2026-10-22); <= 128 worked
             out += api("/api/embed", {"model": model, "input": list(texts[i:i + EMBED_BATCH]), "keep_alive": "10m"}).get("embeddings") or []
-        _require_gpu(model, api)
+        _require_gpu(model, api, error=GpuBusyError)              # a busy shared GPU is a defer signal, not a fault: the drafter catches this and retries next run
         if len(out) != len(texts):
             raise VisionError(f"{model} returned {len(out)} embeddings for {len(texts)} texts")
         return out
@@ -786,8 +824,8 @@ def describe(image: Path, context: dict, *, model: str, api: Callable = _ollama)
     messages = [{"role": "user", "content": alt_text_prompt(context), "images": [base64.b64encode(buf.getvalue()).decode()]}]
 
     def ask() -> str:
-        r = api("/api/chat", {"model": model, "stream": False, "think": False, "keep_alive": "10m", "options": {"temperature": 0},
-                              "messages": messages})
+        r = api("/api/chat", {"model": model, "stream": False, "think": False, "keep_alive": "10m",
+                              "options": {"temperature": 0, "num_ctx": settings.VISION_NUM_CTX}, "messages": messages})
         _require_gpu(model, api)
         return r.get("message", {}).get("content") or ""
 
@@ -1105,7 +1143,8 @@ def draft_month(index: dict, ledger: Ledger, *, today: dt.date, gallery_dir: Pat
                 describe_fn: Callable[..., str] = describe, pick_model: Callable[[], str] = vision_model,
                 style_source: Callable[[], Callable[[str], dict]] | None = None, prints: dict[int, str] | None = None,
                 rules: Rules | None = None, audit: Audit | None = None, local: dict[int, dict] | None = None,
-                fetch_photo: Callable[[int], Path] | None = None, rejects: RejectBudget | None = None) -> dict:
+                fetch_photo: Callable[[int], Path] | None = None, rejects: RejectBudget | None = None,
+                ensure_gpu: Callable[[str], None] | None = None) -> dict:
     """Top up the unposted ordinary drafts (drafted or approved) to keep_pending from the observations that are not taken: posted, rejected
     or awaiting an outcome (posting) ever, or already in a pending draft or a themed draft still to be posted.
 
@@ -1114,7 +1153,9 @@ def draft_month(index: dict, ledger: Ledger, *, today: dt.date, gallery_dir: Pat
     `today`'s month of any year),
     month_posting (only this month's drafts count as pending, an earlier month's expired), prints_first (observations with a print
     first), year_rotation (years take turns), skip_casual. The owner's alt-text style is required: style_source() (default: the saved
-    profile + the pool's embed model) is loaded once, before any drafting; a missing profile raises and drafts nothing. prints
+    profile + the pool's embed model) is loaded once, before any drafting; a missing profile raises and drafts nothing. ensure_gpu, when
+    given (the CLI passes _ensure_on_gpu), is called with the resolved model once there are eligible candidates to draft (never when nothing is eligible), to wait for it to be wholly on the GPU
+    before any inference; it raises rather than let a shared, busy GPU push the models to the CPU; the style/embed model raises GpuBusyError likewise, so the CLI defers the run rather than failing it. prints
     ({obs_id: url}, default load_prints()) adds a print link to the observations it lists. Every decision goes to the audit log.
     Draft-hook rejects are capped (`rejects`, default MAX_DRAFT_REJECTS per call): the run stops there, audits draft_reject_cap and reports
     "reject_cap". Returns {"month", "pending", "drafted", "skipped"}."""
@@ -1152,7 +1193,6 @@ def draft_month(index: dict, ledger: Ledger, *, today: dt.date, gallery_dir: Pat
             years[o] = (v.get("observed_on") or "0000")[:4]
             from_local += 1
     model = model or pick_model()
-    style = (style_source or default_style)()
     fetch_photo = fetch_photo or default_photo_fetch(rules)
     order = order_candidates(cands, seen, seed=today.isoformat(), rotate_years=rules.on("year_rotation"), years=years)
     if rules.on("prints_first"):
@@ -1161,6 +1201,11 @@ def draft_month(index: dict, ledger: Ledger, *, today: dt.date, gallery_dir: Pat
                      rules=rules, audit=audit)                    # the hooks reorder the list in place
     audit.log("draft_run", month=month, pending=len(pending), keep_pending=keep_pending, need=need, candidates=len(cands), local_only=from_local,
               taken=len(seen), eligible=len(order), with_print=sum(1 for o in order if o in prints), rules=rules.snapshot())
+    if not order:                                                 # nothing eligible to draft: do not wait on a shared GPU or load the models
+        return report
+    if ensure_gpu is not None:                                    # drafts are due: wait for a shared GPU slot before the models load
+        ensure_gpu(model)
+    style = (style_source or default_style)()
     for obs_id in order:
         if len(report["drafted"]) >= need:
             break
@@ -1296,11 +1341,13 @@ def draft_themes(index: dict, ledger: Ledger, taxonomy: dict[int, dict], themes:
                  pick_model: Callable[[], str] = vision_model, style_source: Callable[[], Callable[[str], dict]] | None = None,
                  prints: dict[int, str] | None = None, rules: Rules | None = None, audit: Audit | None = None,
                  local: dict[int, dict] | None = None, fetch_photo: Callable[[int], Path] | None = None,
-                 rejects: RejectBudget | None = None) -> dict:
-    """Prepare the themed post of each of the next `days_ahead` days (today included) that has an enabled theme and no themed draft yet:
+                 rejects: RejectBudget | None = None, per_day: int = 1, ensure_gpu: Callable[[str], None] | None = None) -> dict:
+    """Prepare up to `per_day` themed posts of each of the next `days_ahead` days (today included): the weekday's first `per_day` enabled themes
+    (themes_for, rotated by week) that have no themed draft yet, each a themed post of
     up to 4 observations of the theme, one photo each (rules: theme_species_first = different species first, species-level IDs before
     coarse ones; prints_first = observations with a print first), none already taken. Nothing happens, and no vision model is loaded,
-    when the `themes` rule is off or there is nothing to draft. Every decision goes to the audit log. Draft-hook rejects are capped like
+    when the `themes` rule is off or there is nothing to draft. ensure_gpu is like draft_month's: called with the model once there is a
+    themed draft to make, to wait for the GPU before inference. Every decision goes to the audit log. Draft-hook rejects are capped like
     draft_month's (`rejects`, shared with it in one social-draft run): at the cap it stops, audits draft_reject_cap and reports "reject_cap".
     Returns {"drafted", "skipped", "short"}."""
     from . import themes as themes_mod
@@ -1322,45 +1369,47 @@ def draft_themes(index: dict, ledger: Ledger, taxonomy: dict[int, dict], themes:
               taken=len(taken), rules=rules.snapshot())
     model = style = None
     for k in range(days_ahead):
-        if rejects.exhausted:
-            report["reject_cap"] = rejects.limit
-            audit.log("draft_reject_cap", scope="theme", limit=rejects.limit, drafted=len(report["drafted"]))
-            break
         day = today + dt.timedelta(days=k)
-        theme = themes_mod.theme_for(day, themes)
-        if theme is None or (day.isoformat(), theme.key) in have:
-            continue
-        ids = list(themes_mod.pick_group(theme, candidates, day=day, taken=taken, species_first=rules.on("theme_species_first")))
-        if ids:
-            before = list(ids)
-            social_hooks.run("order", {"candidates": ids, "kind": f"theme:{theme.key}", "taxonomy": taxonomy, "ledger": ledger, "today": today,
-                                       "rules": rules}, rules=rules, audit=audit)
-            ids[:] = [o for o in ids if o in before]              # reordered or thinned by the hooks, never extended
-        if not ids:
-            report["short"][day.isoformat()] = f"{theme.name}: fewer than {theme.min_photos} observations left"
-            audit.log("theme_short", day=day.isoformat(), theme=theme.key, reason=report["short"][day.isoformat()])
-            continue
-        if model is None:
-            model = pick_model()
-            style = (style_source or default_style)()
-        try:
-            draft, skipped = make_group_draft(ids, rels_of, theme, day, gallery_dir=gallery_dir, drafts_dir=drafts_dir, model=model, fetch=fetch,
-                                              read_label=read_label, describe_fn=describe_fn, style=style, prints=prints,
-                                              skip_casual=rules.on("skip_casual"), fetch_photo=fetch_photo or default_photo_fetch(rules),
-                                              rules=rules, audit=audit, rejects=rejects)
-        except SkipObservation as e:
-            report["short"][day.isoformat()] = str(e)
-            audit.log("theme_short", day=day.isoformat(), theme=theme.key, reason=str(e))
-            continue
-        report["skipped"].update({str(o): r for o, r in skipped.items()})
-        for o, reason in skipped.items():
-            audit.log("draft_skipped", obs_id=o, theme=theme.key, reason=reason)
-        ledger.append_locked("drafted", draft["draft_id"], obs_id=draft["obs_id"], obs_ids=draft["obs_ids"], month=draft["month"], kind="theme",
-                             theme=theme.key, for_date=draft["for_date"], images=len(draft["images"]), image_hashes=draft["image_hashes"])
-        audit.log("theme_drafted", draft_id=draft["draft_id"], theme=theme.key, for_date=draft["for_date"], obs_ids=draft["obs_ids"],
-                  with_print=sum(1 for o in draft["obs_ids"] if o in prints))
-        taken |= set(draft["obs_ids"])
-        report["drafted"].append(draft["draft_id"])
+        for theme in themes_mod.themes_for(day, themes)[:per_day]:     # up to per_day themes a day, in the week's rotated order, each on different observations
+            if rejects.exhausted:
+                break
+            if (day.isoformat(), theme.key) in have:
+                continue
+            ids = list(themes_mod.pick_group(theme, candidates, day=day, taken=taken, species_first=rules.on("theme_species_first")))
+            if ids:
+                before = list(ids)
+                social_hooks.run("order", {"candidates": ids, "kind": f"theme:{theme.key}", "taxonomy": taxonomy, "ledger": ledger, "today": today,
+                                           "rules": rules}, rules=rules, audit=audit)
+                ids[:] = [o for o in ids if o in before]              # reordered or thinned by the hooks, never extended
+            if not ids:
+                report["short"][day.isoformat()] = f"{theme.name}: fewer than {theme.min_photos} observations left"
+                audit.log("theme_short", day=day.isoformat(), theme=theme.key, reason=report["short"][day.isoformat()])
+                continue
+            if model is None:
+                model = pick_model()
+                if ensure_gpu is not None:                     # a themed draft is due: wait for a shared GPU slot before the models load
+                    ensure_gpu(model)
+                style = (style_source or default_style)()
+            try:
+                draft, skipped = make_group_draft(ids, rels_of, theme, day, gallery_dir=gallery_dir, drafts_dir=drafts_dir, model=model, fetch=fetch,
+                                                  read_label=read_label, describe_fn=describe_fn, style=style, prints=prints,
+                                                  skip_casual=rules.on("skip_casual"), fetch_photo=fetch_photo or default_photo_fetch(rules),
+                                                  rules=rules, audit=audit, rejects=rejects)
+            except SkipObservation as e:
+                report["short"][day.isoformat()] = str(e)
+                audit.log("theme_short", day=day.isoformat(), theme=theme.key, reason=str(e))
+                continue
+            report["skipped"].update({str(o): r for o, r in skipped.items()})
+            for o, reason in skipped.items():
+                audit.log("draft_skipped", obs_id=o, theme=theme.key, reason=reason)
+            ledger.append_locked("drafted", draft["draft_id"], obs_id=draft["obs_id"], obs_ids=draft["obs_ids"], month=draft["month"], kind="theme",
+                                 theme=theme.key, for_date=draft["for_date"], images=len(draft["images"]), image_hashes=draft["image_hashes"])
+            audit.log("theme_drafted", draft_id=draft["draft_id"], theme=theme.key, for_date=draft["for_date"], obs_ids=draft["obs_ids"],
+                      with_print=sum(1 for o in draft["obs_ids"] if o in prints))
+            taken |= set(draft["obs_ids"])
+            report["drafted"].append(draft["draft_id"])
+        if rejects.exhausted:
+            break
     if rejects.exhausted and "reject_cap" not in report:
         report["reject_cap"] = rejects.limit
         audit.log("draft_reject_cap", scope="theme", limit=rejects.limit, drafted=len(report["drafted"]))
@@ -1389,10 +1438,11 @@ def _drop_review_claim(ddir: Path) -> bool:
 
 
 def approve(ledger: Ledger, drafts_dir: Path, draft_id: str, *, rules: Rules | None = None, audit: Audit | None = None,
-            by: str = "owner") -> dict:
+            by: str = "owner", now: dt.datetime | None = None) -> dict:
     """Approve a drafted (or failed) draft, binding the approval to the hash of its files as they are now. With the strip_review_claim rule
     on (the default) the legacy review-claim line is removed from the draft first, so the hash covers the text that will be sent. `by`
-    ("owner" | "auto") goes to the audit log."""
+    ("owner" | "auto") goes to the audit log. `now` timestamps the ledger record (default: the local wall clock); a posting run passes its
+    own `now` so the approval shares the run's clock -- the ledger stays one consistent timeline and does not pick up the real date in a test."""
     rules, audit = rules or load_rules(), audit or Audit()
     d = ledger.drafts().get(draft_id)
     if d is None:
@@ -1401,7 +1451,7 @@ def approve(ledger: Ledger, drafts_dir: Path, draft_id: str, *, rules: Rules | N
         raise SocialError(f"draft {draft_id} is {d['state']}; only a drafted or failed draft can be approved")
     stripped = rules.on("strip_review_claim") and _drop_review_claim(Path(drafts_dir) / draft_id)
     _audit_or_stop(audit, "approved", then="the draft was not approved", draft_id=draft_id, by=by, review_claim_removed=bool(stripped))
-    return ledger.append("approved", draft_id, obs_id=d["obs_id"], month=d["month"], hash=draft_hash(Path(drafts_dir) / draft_id))
+    return ledger.append("approved", draft_id, obs_id=d["obs_id"], month=d["month"], hash=draft_hash(Path(drafts_dir) / draft_id), now=now)
 
 
 def reject(ledger: Ledger, draft_id: str, reason: str = "") -> dict:
@@ -1711,7 +1761,7 @@ def _post_next(ledger: Ledger, drafts_dir: Path, *, now: dt.datetime, live: bool
                 "reason": f"{len(taken_back)} drafts were withdrawn before sending (the cap per run is {MAX_PRE_SEND_WITHDRAWALS}); nothing was posted"}
     ddir = Path(drafts_dir) / draft_id
     if needs_approval and live:
-        approve(ledger, drafts_dir, draft_id, rules=rules, audit=audit, by="owner" if explicit else "auto")
+        approve(ledger, drafts_dir, draft_id, rules=rules, audit=audit, by="owner" if explicit else "auto", now=now)
         drafts = ledger.drafts()
     elif not needs_approval and draft_hash(ddir) != drafts[draft_id]["approved_hash"]:
         raise SocialError(f"draft {draft_id} changed after it was approved: review it and approve it again")

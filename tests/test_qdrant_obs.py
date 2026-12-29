@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -189,6 +191,116 @@ class TestSources:
         assert [len([a for a in c if a.endswith(".jpg")]) for c in calls] == [2, 2, 1]
         assert out[paths[0]] == {"title": "12345", "caption": "c a.jpg", "keywords": ["a", "true"]}
         assert out[paths[1]]["keywords"] == ["single"]
+
+    def test_a_whole_chunk_of_paths_rides_stdin_so_the_command_line_never_overruns(self, monkeypatch):
+        # Regression: as the gallery grew, a 400-path chunk as argv (~42 KiB) overran Windows'
+        # command-line limit and raised FileNotFoundError [WinError 206], leaving the index stale.
+        # The default runner must put the paths on exiftool's stdin (-@ -), keeping argv constant.
+        seen = {}
+
+        def fake_run(cmd, **kwargs):                              # records the call; returns exiftool-shaped JSON from the stdin args
+            seen["cmd"] = cmd
+            seen["args"] = kwargs["input"].decode("utf-8").split("\n")
+            files = [a for a in seen["args"] if a.endswith(".jpg")]
+            rows = [{"SourceFile": f, "Title": f"T{Path(f).stem}", "Caption-Abstract": "c", "Keywords": [Path(f).stem]} for f in files]
+            result = MagicMock()
+            result.stdout = json.dumps(rows).encode("utf-8")
+            return result
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        paths = [Path(f"D:/bio-cache/photos/darkroom/gallery/2026-07-{(i % 28) + 1:02d}/"
+                      f"DSC_{i:05d}_P1030000_enhanced_isoa_ghqv2_stock_q95_2048.jpg") for i in range(400)]
+        out = qdrant_obs.read_labels(paths, exiftool="exiftool", chunk=400)
+
+        assert seen["cmd"] == ["exiftool", "-@", "-"]            # the whole chunk is on stdin; argv does not grow with the file count
+        assert seen["args"] == ["-j", "-charset", "utf8", "-charset", "filename=utf8", "-charset", "iptc=UTF8", "-XMP-dc:Title",
+                                "-IPTC:Caption-Abstract", "-IPTC:Keywords", "-Error", *[str(p) for p in paths]]
+        assert out[paths[0]] == {"title": f"T{paths[0].stem}", "caption": "c", "keywords": [paths[0].stem]}
+        assert out[paths[399]] == {"title": f"T{paths[399].stem}", "caption": "c", "keywords": [paths[399].stem]}
+
+    def test_a_two_file_chunk_rides_the_same_stdin_runner(self, monkeypatch):
+        # Positive twin: the small case takes the identical stdin path, so the big-chunk assertion
+        # above is the runner's design, not an input size that happened to fit on the command line.
+        seen = {}
+
+        def fake_run(cmd, **kwargs):
+            seen["cmd"] = cmd
+            seen["args"] = kwargs["input"].decode("utf-8").split("\n")
+            files = [a for a in seen["args"] if a.endswith(".jpg")]
+            result = MagicMock()
+            result.stdout = json.dumps([{"SourceFile": f, "Title": "t", "Caption-Abstract": "c", "Keywords": ["k"]} for f in files]).encode("utf-8")
+            return result
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        paths = [Path("D:/g/one.jpg"), Path("D:/g/two.jpg")]
+        out = qdrant_obs.read_labels(paths, exiftool="exiftool", chunk=400)
+
+        assert seen["cmd"] == ["exiftool", "-@", "-"]
+        assert seen["args"] == ["-j", "-charset", "utf8", "-charset", "filename=utf8", "-charset", "iptc=UTF8", "-XMP-dc:Title",
+                                "-IPTC:Caption-Abstract", "-IPTC:Keywords", "-Error", str(paths[0]), str(paths[1])]
+        assert out[paths[0]] == {"title": "t", "caption": "c", "keywords": ["k"]}
+
+    def test_a_non_ascii_path_is_read_back_not_dropped(self, monkeypatch):
+        # Regression: stdin carries UTF-8 bytes, so exiftool needs `-charset filename=utf8` to read a
+        # path like .../cafe\u0301.jpg. Without it exiftool decodes the name in the Windows code page,
+        # fails to find the file, and (with -Error) returns an Error record -> the label would be lost.
+        seen = {}
+
+        def fake_run(cmd, **kwargs):                              # a faithful exiftool: resolves the stdin path only when told filenames are UTF-8
+            seen["args"] = kwargs["input"].decode("utf-8").split("\n")
+            utf8_filenames = "filename=utf8" in seen["args"]
+            rows = []
+            for f in [a for a in seen["args"] if a.endswith(".jpg")]:
+                if any(ord(c) > 127 for c in f) and not utf8_filenames:
+                    rows.append({"SourceFile": f, "Error": "File not found"})      # code-page misread of a non-ASCII name
+                else:
+                    rows.append({"SourceFile": f, "Title": Path(f).stem, "Caption-Abstract": "c", "Keywords": ["k"]})
+            result = MagicMock()
+            result.stdout = json.dumps(rows).encode("utf-8")
+            return result
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        cafe, plain = Path("D:/g/caf\u00e9.jpg"), Path("D:/g/plain.jpg")
+        out = qdrant_obs.read_labels([cafe, plain], exiftool="exiftool", chunk=400)
+
+        assert "filename=utf8" in seen["args"]                                     # the flag the regression is about
+        assert out[cafe] == {"title": "caf\u00e9", "caption": "c", "keywords": ["k"]}
+        assert out[plain] == {"title": "plain", "caption": "c", "keywords": ["k"]}
+
+    def test_one_unreadable_file_in_a_chunk_does_not_abort_the_others(self, monkeypatch):
+        # Regression: exiftool exits non-zero when one file is unreadable; the runner must not raise
+        # on that (no check=True) or a single bad file would sink the whole ~400-file sync.
+        def fake_run(cmd, **kwargs):
+            if kwargs.get("check"):                              # faithful subprocess.run: check=True raises on a non-zero exit
+                raise subprocess.CalledProcessError(1, cmd)
+            rows = [{"SourceFile": "D:/g/good.jpg", "Title": "g", "Caption-Abstract": "c", "Keywords": ["k"]},
+                    {"SourceFile": "D:/g/bad.jpg", "Error": "File format error"}]
+            return subprocess.CompletedProcess(cmd, 1, json.dumps(rows).encode("utf-8"), b"Error: bad.jpg")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        good, bad = Path("D:/g/good.jpg"), Path("D:/g/bad.jpg")
+        out = qdrant_obs.read_labels([good, bad], exiftool="exiftool", chunk=400)
+
+        assert out[good] == {"title": "g", "caption": "c", "keywords": ["k"]}
+        assert out[bad] == {"title": "", "caption": "", "keywords": []}            # the error record is dropped -> a miss, not a crash
+
+    def test_a_clean_chunk_exits_zero_and_every_file_is_read(self, monkeypatch):
+        # Positive twin: when no file errors, exiftool exits zero and both labels come back in full.
+        # It exits zero, so it passes whether or not the runner sets check -- a clean read is untouched.
+        def fake_run(cmd, **kwargs):
+            rc = 0
+            if kwargs.get("check") and rc:
+                raise subprocess.CalledProcessError(rc, cmd)
+            rows = [{"SourceFile": "D:/g/one.jpg", "Title": "1", "Caption-Abstract": "c", "Keywords": ["k"]},
+                    {"SourceFile": "D:/g/two.jpg", "Title": "2", "Caption-Abstract": "c", "Keywords": ["k"]}]
+            return subprocess.CompletedProcess(cmd, rc, json.dumps(rows).encode("utf-8"), b"")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        one, two = Path("D:/g/one.jpg"), Path("D:/g/two.jpg")
+        out = qdrant_obs.read_labels([one, two], exiftool="exiftool", chunk=400)
+
+        assert out[one] == {"title": "1", "caption": "c", "keywords": ["k"]}
+        assert out[two] == {"title": "2", "caption": "c", "keywords": ["k"]}
 
     def test_inat_is_fetched_in_chunks_cached_and_a_missing_observation_is_marked_not_refetched(self, tmp_path):
         calls = []

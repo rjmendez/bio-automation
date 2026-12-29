@@ -341,6 +341,13 @@ CONTEXT = {"common_name": "Lattice Orbweaver", "scientific_name": "Araneus thadd
 
 
 class TestDescribe:
+    def test_the_vision_request_bounds_num_ctx_so_the_model_loads_beside_the_text_model(self, tmp_path):
+        img = jpeg(tmp_path / "1.jpg")
+        api = FakeOllama()
+        social.describe(img, CONTEXT, model="vis:1", api=api)
+        path, body = api.calls[0]
+        assert path == "/api/chat" and body["options"]["num_ctx"] == social.settings.VISION_NUM_CTX
+
     def test_alt_text_comes_from_the_model_with_every_fact_in_the_prompt(self, tmp_path):
         img = jpeg(tmp_path / "1.jpg", size=(2000, 1000))
         api = FakeOllama(content="  A spider rests\n at the centre of its web. ")
@@ -873,6 +880,8 @@ class TestScheduledPosts:
         slots = [NOW + dt.timedelta(hours=h) for h in (-1, 3, 11)]                      # 08:00, 12:00, 20:00
         got = [social.post_next(ledger, drafts, now=t, live=True, send=send)["draft_id"] for t in slots]
         assert got == ["2026-10-obs1", "2026-10-obs2", "2026-10-obs3"]
+        approved_at = {r["draft_id"]: r["at"] for r in ledger.records() if r["event"] == "approved"}
+        assert approved_at == {f"2026-10-obs{i}": slots[i - 1].isoformat(timespec="seconds") for i in (1, 2, 3)}   # the run's clock, not the real date
         fourth = social.post_next(ledger, drafts, now=NOW + dt.timedelta(hours=12), live=True, send=send)
         assert fourth == {"status": "done for today", "posted_today": ["2026-10-obs1", "2026-10-obs2", "2026-10-obs3"]}
         assert len(send.calls) == 3
@@ -1327,7 +1336,7 @@ class TestStyleWiring:
     def test_embedder_refuses_cpu_inference(self, tmp_path, monkeypatch):
         monkeypatch.setenv("BIO_EMBED_MODEL", "emb:1")
         _, embed = social.embedder(api=RecordingEmbedApi(vram=40))
-        with pytest.raises(VisionError, match=r"emb:1 is not fully on the GPU"):
+        with pytest.raises(social.GpuBusyError, match=r"emb:1 is not fully on the GPU"):   # GpuBusyError (not a plain VisionError) so the drafter defers the run instead of failing it
             embed(["a"])
         _, embed = social.embedder(api=RecordingEmbedApi(vram=100))
         assert embed(["abc"]) == [[3.0]]
@@ -1942,3 +1951,156 @@ class TestConsoleEncoding:
         cli.tolerate_console_encoding()
         print("still works")
         assert sys.stdout.getvalue() == "still works\n"
+
+
+class _GpuApi:
+    """Records Ollama calls. /api/ps reports `model` with `size` and a size_vram taken in turn from `vram` (one value per read; None =
+    the model is not loaded, so ps lists nothing); the last value repeats once the list runs out. /api/generate only records."""
+
+    def __init__(self, vram, size=100, model="vis:1"):
+        self.vram, self.size, self.model = list(vram), size, model
+        self.calls = []
+        self._i = 0
+
+    def __call__(self, path, body=None, **kw):
+        self.calls.append((path, body))
+        if path == "/api/ps":
+            v = self.vram[self._i] if self._i < len(self.vram) else self.vram[-1]
+            self._i += 1
+            return {"models": [] if v is None else [{"name": self.model, "size": self.size, "size_vram": v}]}
+        if path == "/api/generate":
+            return {}
+        raise AssertionError(path)
+
+
+class _Clock:
+    """A fake monotonic clock that advances only when sleep() is called, so a wait loop runs in no real time."""
+
+    def __init__(self):
+        self.t = 0.0
+
+    def now(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.t += seconds
+
+
+class TestFullyOnGpu:
+    def test_vram_at_or_above_the_size_is_on_the_gpu(self):
+        assert social._fully_on_gpu({"size": 100, "size_vram": 100}) is True        # exactly placed
+        assert social._fully_on_gpu({"size": 100, "size_vram": 140}) is True        # fully placed, with headroom
+
+    def test_a_short_absent_or_zero_size_entry_is_not_on_the_gpu(self):
+        assert social._fully_on_gpu({"size": 100, "size_vram": 99}) is False         # one byte in system RAM is still CPU inference
+        assert social._fully_on_gpu(None) is False                                   # not loaded at all
+        assert social._fully_on_gpu({"size": 0, "size_vram": 0}) is False            # a 0-size entry is not really a loaded model
+
+
+class TestEnsureOnGpu:
+    def test_a_model_already_wholly_on_the_gpu_returns_at_once_without_loading(self):
+        api, clock = _GpuApi(vram=[100]), _Clock()
+        social._ensure_on_gpu("vis:1", api, wait_s=600, poll_s=6, sleep=clock.sleep, clock=clock.now)
+        assert [p for p, _ in api.calls] == ["/api/ps"]          # one placement check, nothing (re)loaded
+        assert clock.t == 0.0                                    # and no waiting
+
+    def test_it_waits_out_a_busy_gpu_and_returns_once_the_model_lands_on_the_gpu(self):
+        api, clock = _GpuApi(vram=[None, 60, 100]), _Clock()     # not loaded, then CPU-partial, then wholly on the GPU
+        social._ensure_on_gpu("vis:1", api, wait_s=600, poll_s=6, sleep=clock.sleep, clock=clock.now)
+        gen = [body for p, body in api.calls if p == "/api/generate"]
+        assert {"model": "vis:1", "keep_alive": 0} in gen        # dropped the CPU-partial copy so the reload could land on the GPU
+        assert [b for b in gen if b.get("keep_alive") == "10m"]  # and (re)loaded it
+        assert clock.t == 12.0                                   # two 6 s polls, no more
+
+    def test_a_model_that_never_lands_on_the_gpu_is_refused_after_the_wait(self):
+        api, clock = _GpuApi(vram=[60]), _Clock()                # always CPU-partial
+        with pytest.raises(social.GpuBusyError, match=r"vis:1 is not fully on the GPU after 18s"):   # GpuBusyError so the CLI can tell contention from a real failure and defer
+            social._ensure_on_gpu("vis:1", api, wait_s=18, poll_s=6, sleep=clock.sleep, clock=clock.now)
+        assert clock.t == 18.0
+
+    def test_a_zero_wait_refuses_a_model_that_is_not_already_on_the_gpu(self):
+        api, clock = _GpuApi(vram=[60]), _Clock()                # the positive twin is the already-on-GPU case above
+        with pytest.raises(social.GpuBusyError, match=r"vis:1 is not fully on the GPU after 0s"):
+            social._ensure_on_gpu("vis:1", api, wait_s=0, poll_s=6, sleep=clock.sleep, clock=clock.now)
+        assert [p for p, _ in api.calls] == ["/api/ps"]          # refused on the first check, nothing loaded
+        assert clock.t == 0.0
+
+
+class TestDraftMonthGpuWait:
+    def _one_research_grade_obs(self, tmp_path):
+        g = tmp_path / "gallery"
+        jpeg(g / "2024/2024-10/a.jpg", size=(300, 200))
+        return g, {"files": {"2024/2024-10/a.jpg": 1}}
+
+    def test_the_waiter_runs_with_the_resolved_model_before_any_alt_text(self, tmp_path):
+        g, index = self._one_research_grade_obs(tmp_path)
+        desc = RecordingDescribe()
+        seen = []
+        report = social.draft_month(index, Ledger(tmp_path / "l.jsonl"), today=dt.date(2026, 10, 21), gallery_dir=g, drafts_dir=tmp_path / "d",
+                                    keep_pending=1, model="vis:1", fetch=RecordingFetch({1: observation(1)}), read_label=labels,
+                                    describe_fn=desc, pick_model=no_model, style_source=lambda: None,
+                                    ensure_gpu=lambda m: seen.append((m, len(desc.calls))))
+        assert report["drafted"] == ["2026-10-obs1"]
+        assert seen == [("vis:1", 0)]                            # called once, with the resolved model, before any image was described
+
+    def test_a_wait_failure_stops_the_run_before_any_alt_text(self, tmp_path):
+        g, index = self._one_research_grade_obs(tmp_path)
+        desc = RecordingDescribe()
+
+        def refuse(model):
+            raise VisionError(f"{model} is not fully on the GPU after 600s (loaded: None); refusing CPU inference")
+
+        with pytest.raises(VisionError, match=r"vis:1 is not fully on the GPU"):
+            social.draft_month(index, Ledger(tmp_path / "l.jsonl"), today=dt.date(2026, 10, 21), gallery_dir=g, drafts_dir=tmp_path / "d",
+                               keep_pending=1, model="vis:1", fetch=RecordingFetch({1: observation(1)}), read_label=labels,
+                               describe_fn=desc, pick_model=no_model, style_source=lambda: None, ensure_gpu=refuse)
+        assert desc.calls == []                                  # gated before any inference
+
+    def test_nothing_eligible_to_draft_never_waits_on_the_gpu(self, tmp_path):
+        seen = []
+
+        def no_style():
+            raise AssertionError("the style/embed model must not load when nothing is eligible to draft")
+
+        report = social.draft_month({"files": {}}, Ledger(tmp_path / "l.jsonl"), today=dt.date(2026, 10, 21),   # empty index: the queue wants a draft but nothing is eligible
+                                    gallery_dir=tmp_path / "g", drafts_dir=tmp_path / "d", keep_pending=1, model="vis:1",
+                                    pick_model=no_model, style_source=no_style, ensure_gpu=lambda m: seen.append(m))
+        assert report["drafted"] == [] and report["pending"] == 0    # need > 0 (an empty queue wants one) yet there is nothing to draft
+        assert seen == []                                            # so no GPU wait and no model load — the positive twin above waits with ("vis:1", 0)
+
+
+class TestSocialDraftDefersOnBusyGpu:
+    def _args(self, tmp_path):
+        import argparse
+        return argparse.Namespace(date="2026-10-21", index=str(tmp_path / "i.json"), gallery_dir=str(tmp_path / "g"),
+                                  keep_pending=None, no_themes=True)
+
+    def _stub_deps(self, monkeypatch, tmp_path):
+        from bio_automation import cli, social, social_rules
+        rules = rules_with(themes=False, lower_quality_photos=False)          # built before the patch; skips the themed and local-photo paths
+        monkeypatch.setattr(social_rules, "load_rules", lambda *a, **k: rules)
+        monkeypatch.setattr(social, "load_index", lambda p: {"files": {}})
+        monkeypatch.setattr(social, "Ledger", lambda *a, **k: object())       # unused once draft_month and run_maintenance are stubbed
+        monkeypatch.setattr(cli, "run_maintenance", lambda *a, **k: None)
+        return cli, social
+
+    def test_a_busy_gpu_defers_the_run_with_exit_zero_and_no_failure(self, tmp_path, monkeypatch, capsys):
+        cli, social = self._stub_deps(monkeypatch, tmp_path)
+
+        def busy(*a, **k):
+            raise social.GpuBusyError("vis:1 is not fully on the GPU after 600s (loaded: None); the shared GPUs stayed busy")
+
+        monkeypatch.setattr(social, "draft_month", busy)
+        assert cli.cmd_social_draft(self._args(tmp_path)) == 0                 # exit 0 => social-prep marks the step ok, no prep_failed alert
+        report = json.loads(capsys.readouterr().out)
+        assert report["deferred"].startswith("vis:1 is not fully on the GPU") and report["local_photos"] == 0 and report["withdrawn"] == []
+
+    def test_a_different_vision_failure_is_not_swallowed(self, tmp_path, monkeypatch):
+        cli, social = self._stub_deps(monkeypatch, tmp_path)
+
+        def broken(*a, **k):
+            raise social.VisionError("vis:1 returned no alt text")            # a real failure, not GPU contention: it must still fail the step
+
+        monkeypatch.setattr(social, "draft_month", broken)
+        with pytest.raises(VisionError, match=r"returned no alt text"):
+            cli.cmd_social_draft(self._args(tmp_path))
