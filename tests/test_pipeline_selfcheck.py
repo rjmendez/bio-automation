@@ -130,6 +130,38 @@ class TestStuck:
         assert check.level == "warn" and check.message == "a message has been claimed for 7.0 h, longer than any live worker keeps a lease (6.0 h)"
 
 
+class TestThroughput:
+    def make(self, tmp_path, n, advance):
+        """A queue with `n` never-claimed messages, then the clock advanced so they have all waited `advance` seconds."""
+        clock = Clock()
+        q = Queue(tmp_path / "q.sqlite3", clock=clock)
+        for i in range(n):
+            q.publish("t", {"n": i})
+        clock.now += advance
+        return q
+
+    def test_an_empty_queue_is_ok(self, tmp_path):
+        assert sc.check_throughput(self.make(tmp_path, 0, 0.0)) == sc.Check("throughput", "ok", "0 pending, nothing stalled")
+
+    def test_a_young_backlog_is_draining(self, tmp_path):
+        assert sc.check_throughput(self.make(tmp_path, 3, 600.0)) == sc.Check("throughput", "ok", "3 pending, oldest 10.0 min (draining)")
+
+    def test_a_day_old_backlog_warns(self, tmp_path):
+        assert sc.check_throughput(self.make(tmp_path, 3, 25 * 3600.0)) == sc.Check("throughput", "warn", "3 pending and the oldest has waited 25.0 h: the backlog is not draining")
+
+    def test_a_three_day_backlog_fails_as_stalled(self, tmp_path):
+        assert sc.check_throughput(self.make(tmp_path, 3, 73 * 3600.0)) == sc.Check(
+            "throughput", "fail", "3 pending and the oldest has waited 73.0 h (over 72.0 h): the pipeline has stalled, not merely fallen behind")
+
+    def test_the_warn_edge_is_a_full_day(self, tmp_path):
+        assert sc.check_throughput(self.make(tmp_path, 1, 24 * 3600.0)).level == "ok"           # exactly a day: still draining
+        assert sc.check_throughput(self.make(tmp_path, 1, 24 * 3600.0 + 1)).level == "warn"
+
+    def test_the_fail_edge_is_three_days(self, tmp_path):
+        assert sc.check_throughput(self.make(tmp_path, 1, 72 * 3600.0)).level == "warn"          # exactly three days: still a warning
+        assert sc.check_throughput(self.make(tmp_path, 1, 72 * 3600.0 + 1)).level == "fail"
+
+
 class TestWorkers:
     def beat(self, tmp_path, worker_id, stage, pid, ts, state="idle"):
         hb = worker_runtime.Heartbeat(tmp_path, worker_id, stage, clock=lambda: ts, pid=pid)
@@ -277,8 +309,8 @@ class TestRunAndDeploy:
     def test_a_healthy_machine_with_no_workers_is_a_warning_only_for_the_workers(self, tmp_path):
         checks = self.run(tmp_path)
         assert [(c.name, c.level) for c in checks] == [
-            ("imports", "ok"), ("queue", "ok"), ("depth", "ok"), ("stuck", "ok"), ("workers", "warn"), ("crash-loop", "ok"), ("gpu", "ok"),
-            ("inat-pace", "ok"), ("disk-C", "ok"), ("disk-D", "ok")]
+            ("imports", "ok"), ("queue", "ok"), ("depth", "ok"), ("stuck", "ok"), ("throughput", "ok"), ("workers", "warn"), ("crash-loop", "ok"),
+            ("gpu", "ok"), ("inat-pace", "ok"), ("disk-C", "ok"), ("disk-D", "ok")]
         assert sc.worst(checks) == "warn"
 
     def test_deploy_mode_downgrades_machine_state_failures_but_not_code_failures(self):
