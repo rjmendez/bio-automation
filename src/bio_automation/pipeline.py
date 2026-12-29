@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import re
 import shutil
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -132,6 +133,126 @@ def copy_into_raw(folder: Path, source: Path) -> list[Path]:
         destination = raw_dir / file_path.name
         if not destination.exists():
             shutil.copy2(file_path, destination)
+        copied.append(destination)
+    return copied
+
+
+class CopyVerificationError(RuntimeError):
+    """A copy into source/raw/ did not match its source file byte-for-byte
+    (size and sha256) after the copy -- see :func:`verified_copy_into_raw`."""
+
+
+def _sha256(path: Path, _chunk: int = 1 << 20) -> str:
+    """Streamed sha256 of *path* (1 MiB chunks -- a raw file is tens of MB, so
+    never read whole into memory)."""
+    import hashlib
+
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(_chunk), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _verified_copy_file(source: Path, destination: Path) -> None:
+    """Copy one *source* file to *destination* with an integrity check, reusing
+    a byte-identical destination instead of rewriting it.
+
+    Size is the cheap gate: an existing destination is only hashed when its
+    size already equals the source's. If size matches AND sha256 matches, the
+    destination is a true idempotent skip (not rewritten -- its mtime is left
+    alone). Otherwise (missing, wrong size, or same size but different bytes --
+    a truncated/corrupt prior copy) the file is (re-)copied with
+    ``shutil.copy2`` and then verified: both size AND sha256 must match the
+    source or :class:`CopyVerificationError` is raised. The source is hashed at
+    most once per call, and only when a same-size destination already exists or
+    a copy was just made (never for a size mismatch, which re-copies without
+    hashing the stale bytes).
+    """
+    src_size = source.stat().st_size
+    if destination.exists() and destination.stat().st_size == src_size:
+        source_hash = _sha256(source)
+        if _sha256(destination) == source_hash:
+            return  # byte-identical already present -- leave it (and its mtime) untouched
+        shutil.copy2(source, destination)
+    else:
+        source_hash = None
+        shutil.copy2(source, destination)
+
+    if destination.stat().st_size != src_size:
+        raise CopyVerificationError(
+            f"{destination}: size {destination.stat().st_size} != source {source} size {src_size} "
+            "after copy")
+    if source_hash is None:
+        source_hash = _sha256(source)
+    dest_hash = _sha256(destination)
+    if dest_hash != source_hash:
+        raise CopyVerificationError(
+            f"{destination}: sha256 {dest_hash} != source {source} sha256 {source_hash} after copy")
+
+
+def _collision_free_name(name: str, source: Path, claimed: dict[str, Path]) -> str:
+    """A destination basename for *source* that does not collide with a
+    *different* source already claimed this run.
+
+    Two distinct raws on one card can share a basename (e.g.
+    DCIM/100CANON/IMG_0001.CR3 and DCIM/101CANON/IMG_0001.CR3); both map to the
+    same ``source/raw/IMG_0001.CR3``. Without this, the second's size/hash
+    mismatch would make :func:`_verified_copy_file` treat the first as a corrupt
+    prior copy and overwrite it -- silently losing one of two distinct files
+    (last-wins). Instead the second file is disambiguated with its source's
+    parent-folder name (then a numeric tiebreaker) so both survive.
+
+    The name is derived deterministically from the source path, so a re-ingest
+    of the same card assigns the same name again and stays an idempotent
+    byte-identical skip. When *name* is free (the common case: no collision)
+    it is returned unchanged.
+    """
+    if name not in claimed:
+        return name
+    stem, suffix = Path(name).stem, Path(name).suffix
+    parent = re.sub(r"[^A-Za-z0-9]+", "-", source.parent.name).strip("-")
+    base = f"{stem}__{parent}" if parent else stem
+    candidate = f"{base}{suffix}"
+    counter = 1
+    while candidate in claimed:
+        candidate = f"{base}-{counter}{suffix}"
+        counter += 1
+    return candidate
+
+
+def verified_copy_into_raw(
+    folder: Path, source: Path, claimed: dict[str, Path] | None = None
+) -> list[Path]:
+    """Integrity-checked counterpart of :func:`copy_into_raw` used by
+    auto-ingest (see :func:`bio_automation.auto_ingest.ingest_capture_group`).
+
+    Same shape and return value as ``copy_into_raw`` -- it copies every file
+    under *source* (a single file or a directory) into ``source/raw/`` and
+    returns the destination paths -- but each file goes through
+    :func:`_verified_copy_file`, which (unlike ``copy_into_raw``'s name-only
+    "already exists" skip) re-copies a destination whose bytes do not match the
+    source and verifies size+sha256 after every copy. ``copy_into_raw`` itself
+    (the manual ``bio ingest`` path) is deliberately left unchanged.
+
+    *claimed* is an optional, caller-owned ``{destination basename: source
+    path}`` map shared across the calls that fill one ``source/raw/`` this run.
+    When given, a file whose basename a *different* source already claimed is
+    disambiguated via :func:`_collision_free_name` rather than overwriting it,
+    so two distinct raws that share a basename both survive. When omitted
+    (default), behaviour is exactly as before -- the single-call manual-style
+    case with no cross-call collision tracking.
+    """
+    raw_dir = source_raw_dir(folder)
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    copied: list[Path] = []
+    for file_path in discover_source_files(source):
+        name = file_path.name
+        if claimed is not None:
+            name = _collision_free_name(name, file_path, claimed)
+            claimed[name] = file_path
+        destination = raw_dir / name
+        _verified_copy_file(file_path, destination)
         copied.append(destination)
     return copied
 

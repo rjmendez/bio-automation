@@ -419,18 +419,28 @@ def by_day(path: str) -> None:
             f"by_day: {path!r} has no /<YYYY-MM-DD>/ day segment (day-sorted layout required)")
 
 
-def gps_present(jpeg_path: str) -> None:
-    """Raise unless the JPEG at ``jpeg_path`` carries GPS EXIF.
+def image_has_gps(image_path: str | os.PathLike) -> bool:
+    """Return True iff the image at ``image_path`` carries GPS EXIF.
 
     Detected with Pillow: the GPS IFD (0x8825) of the image's EXIF must contain
-    both GPSLatitude (2) and GPSLongitude (4).  Pillow is imported lazily so the
-    module stays dependency-free at import time.
+    both GPSLatitude (2) and GPSLongitude (4).  This is the single, shared GPS
+    detection in this repo -- :func:`gps_present` (the export-postcondition
+    invariant) and the ingest-time per-file GPS record
+    (:mod:`bio_automation.auto_ingest`) both go through it, so there is exactly
+    one definition of "carries GPS".  Pillow is imported lazily so the module
+    stays dependency-free at import time.
     """
     from PIL import Image  # lazy: Pillow is a dependency but not needed to import this module
 
-    with Image.open(jpeg_path) as img:
+    with Image.open(image_path) as img:
         gps = img.getexif().get_ifd(_GPS_IFD_TAG)
-    if _GPS_LATITUDE not in gps or _GPS_LONGITUDE not in gps:
+    return _GPS_LATITUDE in gps and _GPS_LONGITUDE in gps
+
+
+def gps_present(jpeg_path: str) -> None:
+    """Raise unless the JPEG at ``jpeg_path`` carries GPS EXIF (see
+    :func:`image_has_gps` for the detection)."""
+    if not image_has_gps(jpeg_path):
         raise StageContractError(
             f"gps_present: {jpeg_path!r} has no GPS EXIF "
             f"(GPS IFD lacks GPSLatitude/GPSLongitude)")
