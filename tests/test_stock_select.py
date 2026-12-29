@@ -27,6 +27,23 @@ FLOOR = {"n": 100, "p10": 18.4, "p25": 49.7, "median": 114.0, "luma_p10": 35.0, 
 CHECKER_VAR = 1020.0 ** 2
 
 
+def require_symlinks(tmp_path):
+    """Skip the calling test when the OS cannot create symlinks.
+
+    Windows needs the symlink privilege (Developer Mode on, or an elevated
+    shell); without it os.symlink raises OSError WinError 1314. CI runs with the
+    privilege, so the full assertions still run there. Detects by attempting a
+    real symlink in tmp_path rather than guessing from the platform.
+    """
+    probe = tmp_path / "_symlink_probe"
+    try:
+        os.symlink(tmp_path / "_symlink_target", probe)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation unavailable (enable Windows Developer Mode)")
+    else:
+        probe.unlink()
+
+
 def checker(h, w, cols=None):
     """0/255 checkerboard RGB image; cols limits the checkerboard to image columns [0, cols), the rest is flat mid-grey."""
     yy, xx = np.indices((h, w))
@@ -1129,6 +1146,7 @@ class TestPublish:
         assert not link.is_symlink() and os.stat(src).st_nlink == 2
 
     def test_link_into_gallery_hardlinks_on_one_drive_and_symlinks_across_drives(self, tmp_path):
+        require_symlinks(tmp_path)
         src = tmp_path / "render.jpg"
         src.write_bytes(b"jpeg")
         assert stock_select.link_into_gallery(src, tmp_path / "same.jpg", same_drive=lambda a, b: True) == "hardlink"
@@ -1138,6 +1156,7 @@ class TestPublish:
         assert (tmp_path / "other.jpg").read_bytes() == b"jpeg"
 
     def test_a_symlinked_render_counts_as_its_own_link_on_republish(self, tmp_path, monkeypatch):
+        require_symlinks(tmp_path)
         monkeypatch.setattr(stock_select, "_same_drive", lambda a, b: False)
         monkeypatch.setattr(stock_select.link_into_gallery, "__defaults__", (stock_select._same_drive,))
         self.render(tmp_path, "2026-07-31", "2026-07-31_DSC_1_1.jpg")
