@@ -880,6 +880,8 @@ class TestScheduledPosts:
         slots = [NOW + dt.timedelta(hours=h) for h in (-1, 3, 11)]                      # 08:00, 12:00, 20:00
         got = [social.post_next(ledger, drafts, now=t, live=True, send=send)["draft_id"] for t in slots]
         assert got == ["2026-10-obs1", "2026-10-obs2", "2026-10-obs3"]
+        approved_at = {r["draft_id"]: r["at"] for r in ledger.records() if r["event"] == "approved"}
+        assert approved_at == {f"2026-10-obs{i}": slots[i - 1].isoformat(timespec="seconds") for i in (1, 2, 3)}   # the run's clock, not the real date
         fourth = social.post_next(ledger, drafts, now=NOW + dt.timedelta(hours=12), live=True, send=send)
         assert fourth == {"status": "done for today", "posted_today": ["2026-10-obs1", "2026-10-obs2", "2026-10-obs3"]}
         assert len(send.calls) == 3

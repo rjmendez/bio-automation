@@ -1438,10 +1438,11 @@ def _drop_review_claim(ddir: Path) -> bool:
 
 
 def approve(ledger: Ledger, drafts_dir: Path, draft_id: str, *, rules: Rules | None = None, audit: Audit | None = None,
-            by: str = "owner") -> dict:
+            by: str = "owner", now: dt.datetime | None = None) -> dict:
     """Approve a drafted (or failed) draft, binding the approval to the hash of its files as they are now. With the strip_review_claim rule
     on (the default) the legacy review-claim line is removed from the draft first, so the hash covers the text that will be sent. `by`
-    ("owner" | "auto") goes to the audit log."""
+    ("owner" | "auto") goes to the audit log. `now` timestamps the ledger record (default: the local wall clock); a posting run passes its
+    own `now` so the approval shares the run's clock -- the ledger stays one consistent timeline and does not pick up the real date in a test."""
     rules, audit = rules or load_rules(), audit or Audit()
     d = ledger.drafts().get(draft_id)
     if d is None:
@@ -1450,7 +1451,7 @@ def approve(ledger: Ledger, drafts_dir: Path, draft_id: str, *, rules: Rules | N
         raise SocialError(f"draft {draft_id} is {d['state']}; only a drafted or failed draft can be approved")
     stripped = rules.on("strip_review_claim") and _drop_review_claim(Path(drafts_dir) / draft_id)
     _audit_or_stop(audit, "approved", then="the draft was not approved", draft_id=draft_id, by=by, review_claim_removed=bool(stripped))
-    return ledger.append("approved", draft_id, obs_id=d["obs_id"], month=d["month"], hash=draft_hash(Path(drafts_dir) / draft_id))
+    return ledger.append("approved", draft_id, obs_id=d["obs_id"], month=d["month"], hash=draft_hash(Path(drafts_dir) / draft_id), now=now)
 
 
 def reject(ledger: Ledger, draft_id: str, reason: str = "") -> dict:
@@ -1760,7 +1761,7 @@ def _post_next(ledger: Ledger, drafts_dir: Path, *, now: dt.datetime, live: bool
                 "reason": f"{len(taken_back)} drafts were withdrawn before sending (the cap per run is {MAX_PRE_SEND_WITHDRAWALS}); nothing was posted"}
     ddir = Path(drafts_dir) / draft_id
     if needs_approval and live:
-        approve(ledger, drafts_dir, draft_id, rules=rules, audit=audit, by="owner" if explicit else "auto")
+        approve(ledger, drafts_dir, draft_id, rules=rules, audit=audit, by="owner" if explicit else "auto", now=now)
         drafts = ledger.drafts()
     elif not needs_approval and draft_hash(ddir) != drafts[draft_id]["approved_hash"]:
         raise SocialError(f"draft {draft_id} changed after it was approved: review it and approve it again")
