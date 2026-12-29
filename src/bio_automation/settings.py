@@ -164,6 +164,12 @@ SOCIAL_RESTORE_CHECK_MARKER = env_path("BIO_SOCIAL_RESTORE_CHECK_MARKER", CACHE_
 QDRANT_SYNC_MARKER = env_path("BIO_QDRANT_SYNC_MARKER", CACHE_DIR / "state" / "qdrant_sync_marker.json")   # when each Qdrant sync last wrote successfully
 QDRANT_STALE_DAYS = float(env("BIO_QDRANT_STALE_DAYS", 3))                                         # social-selfcheck and social-alerts warn when a sync is older than this
 SOCIAL_ENGAGEMENT_LOG = env_path("BIO_SOCIAL_ENGAGEMENT_LOG", CACHE_DIR / "state" / "social_engagement.jsonl")
+# Staleness watchdog (social_staleness): warn when a critical stage's last SUCCESS is older than its SLA, in days. These catch a stage that
+# silently stopped producing (a dropped scheduled trigger, a crash), which the rate/volume alarms and the slot/queue alarms do not. Qdrant
+# freshness is the fourth such stage, already watched by QDRANT_STALE_DAYS above.
+SOCIAL_ENGAGEMENT_STALE_DAYS = float(env("BIO_SOCIAL_ENGAGEMENT_STALE_DAYS", 3))                   # no engagement snapshot written in this many days
+SOCIAL_DRAFT_STALE_DAYS = float(env("BIO_SOCIAL_DRAFT_STALE_DAYS", 3))                             # no new draft produced in this many days
+SOCIAL_POST_STALE_DAYS = float(env("BIO_SOCIAL_POST_STALE_DAYS", 2))                               # no scheduled post sent in this many days (not checked while posting is paused)
 SOCIAL_SLOTS = env("BIO_SOCIAL_SLOTS", "08:00,12:00,20:00")                                        # the scheduled run times (local), for slot-aware rules
 # app.bsky.embed.images allows 2,000,000 B per image (formerly 1 MB); the official app compresses post images to the same pair
 # (social-app src/lib/constants.ts IMAGE_SIZE_CONFIG_POSTS: maxDimension 4000, maxSize 2000000)

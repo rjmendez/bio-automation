@@ -252,6 +252,23 @@ def check_qdrant_sync(now: dt.datetime) -> Check:
     return Check("qdrant-sync", OK, f"both Qdrant syncs wrote within {settings.QDRANT_STALE_DAYS:g} days")
 
 
+def check_stage_staleness(now: dt.datetime) -> Check:
+    """Each critical stage produced a success within its SLA. Complements check_qdrant_sync (qdrant freshness) and the throughput
+    alarm: this one catches a stage (engagement refresh, drafting, scheduled posting) that silently stopped producing. A warning,
+    never a failure: nothing here stops the next post, it only says the pipeline has quietly fallen behind."""
+    from . import social_alerts, social_controls, social_engagement, social_staleness
+
+    ledger = social_alerts.read_jsonl(Path(settings.SOCIAL_LEDGER))
+    audit = social_alerts.read_jsonl(Path(settings.SOCIAL_AUDIT_LOG))
+    manual_ids = {r.get("draft_id") for r in audit if r.get("event") == "posted" and r.get("manual")}
+    snaps = social_engagement.read_snapshots(Path(settings.SOCIAL_ENGAGEMENT_LOG))
+    paused = social_controls.read_pause() is not None
+    stale = social_staleness.stale_stages(now, ledger=ledger, engagement_snaps=snaps, manual_ids=manual_ids, paused=paused)
+    if stale:
+        return Check("stage-staleness", WARN, "; ".join(s.message for s in stale))
+    return Check("stage-staleness", OK, "engagement refresh, drafting and scheduled posting each produced a success within their SLA")
+
+
 def check_taxonomy() -> Check:
     path = Path(settings.OBS_TAXONOMY_FILE)
     if not path.is_file():
@@ -451,7 +468,7 @@ def run_checks(*, online: bool = False, now: dt.datetime | None = None, drives: 
         file_check, file_rules = check_rules("rules-file")
         extra = [file_check, check_themes("themes-file")]
         rules = file_rules
-    checks = [rules_check, check_extensions(), *([check_cli()] if deploy else []), check_themes(builtin=deploy), *extra, check_ledger(), check_audit_writable(), check_secret_scan(), check_bsky_session(), check_gallery_index(now), check_qdrant_sync(now), check_taxonomy(),
+    checks = [rules_check, check_extensions(), *([check_cli()] if deploy else []), check_themes(builtin=deploy), *extra, check_ledger(), check_audit_writable(), check_secret_scan(), check_bsky_session(), check_gallery_index(now), check_qdrant_sync(now), check_stage_staleness(now), check_taxonomy(),
               check_approved_drafts(), check_pending_quality(rules), check_pause(rules), *([] if deploy else [check_script_drift()]), *check_disks(drives or default_drives(), free or _free_bytes)]
     if online:
         checks += [check_bsky_online(whoami or default_whoami), check_inat_online(inat_probe or default_inat_probe)]

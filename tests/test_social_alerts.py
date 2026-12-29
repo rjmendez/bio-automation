@@ -331,6 +331,28 @@ def test_casual_observations_are_not_stock(env):
     assert stock(env)["low_stock:mushroom-monday"].message.startswith("Mushroom Monday: 0 post(s) left (0 unclaimed")
 
 
+STAGE_SLAS = {"engagement": 3.0, "draft": 3.0, "post": 2.0}
+
+
+def test_stage_stale_fires_for_an_old_draft_but_not_a_fresh_one(env):
+    assert "stage_stale" not in env.kinds(stage_slas=STAGE_SLAS)        # the default env drafted and posted today: nothing stale
+    old = dt.datetime(2026, 10, 18, 7, 0, tzinfo=TZ).isoformat(timespec="seconds")   # the only draft is 5+ days old; the posts stay today
+    env.set_ledger([{"at": at(8, 16), "event": "posted", "draft_id": "a", "obs_id": 1},
+                    {"at": old, "event": "drafted", "draft_id": "c", "obs_id": 3, "month": "2026-10"}])
+    stale = [(a.kind, a.level, a.key, a.message) for a in env.scan(stage_slas=STAGE_SLAS)[0] if a.kind == "stage_stale"]
+    assert stale == [("stage_stale", "warning", "stage_stale:draft:2026-10-23",
+                      f"drafting last succeeded 5.3 days ago ({old}), over the 3-day limit: no new draft has been produced (check `bio social-prep` and the themed stock)")]
+
+
+def test_stage_stale_reads_the_engagement_log(env, tmp_path):
+    eng = tmp_path / "engagement.jsonl"
+    eng.write_text(json.dumps({"uri": "at://x", "at": at(9, 0)}) + "\n", encoding="utf-8")       # a snapshot from today
+    assert "stage_stale" not in [a.kind for a in env.scan(stage_slas=STAGE_SLAS, engagement_file=eng)[0]]
+    old = dt.datetime(2026, 10, 17, 9, 0, tzinfo=TZ).isoformat(timespec="seconds")               # the newest snapshot is 6+ days old
+    eng.write_text(json.dumps({"uri": "at://x", "at": old}) + "\n", encoding="utf-8")
+    assert [a.key for a in env.scan(stage_slas=STAGE_SLAS, engagement_file=eng)[0] if a.kind == "stage_stale"] == ["stage_stale:engagement:2026-10-23"]
+
+
 def test_queue_empty_and_its_twin(env):
     env.set_ledger([{"at": at(8, 16), "event": "posted", "draft_id": "a"}, {"at": at(12, 5), "event": "posted", "draft_id": "b"}])
     alerts, _ = env.scan()

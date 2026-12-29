@@ -19,6 +19,10 @@ The alert command gets the message as UTF-8 bytes on stdin. It runs through Pope
 a grandchild could hold), and on a timeout the whole process tree is killed. Each result is audited: alert_sent, or alert_failed with the reason.
 LOW STOCK counts posts as unclaimed matching observations in the taxonomy cache // the theme's max_photos; "unclaimed" = in no draft that is
 not withdrawn. It is an estimate: the cache holds the observations seen so far, not the gallery index.
+Staleness watchdog (social_staleness): stage_stale (warning) fires when a critical stage's last success is older than its per-stage SLA
+-- engagement refresh, drafting and scheduled posting (the last skipped while paused); qdrant freshness is the fourth such stage, already
+carried by qdrant_stale above. One alert per stale stage, once a day. It catches a stage that silently stopped, which the rate alarm and
+the slot/queue alarms miss.
 Every function takes its inputs (paths, clock, runner) as arguments; the defaults come from settings when the command runs."""
 from __future__ import annotations
 
@@ -209,6 +213,7 @@ def _load_pool(taxonomy_file: Path, themes_file, drafts: dict[str, dict]) -> tup
 def scan(now: dt.datetime, *, since: dt.timedelta = dt.timedelta(hours=24), audit_path: Path | None = None, ledger_path: Path | None = None,
          rules: Rules | None = None, slots: list[dt.time] | None = None, pause_file: Path | None = None, pause_sync_file=social_controls._SETTINGS, log_file: Path | None = None,
          taxonomy_file: Path | None = None, themes_file: Path | None = None, qdrant_marker: Path | None = None, qdrant_stale_days: float | None = None,
+         engagement_file: Path | None = None, stage_slas: dict | None = None,
          disk_free: Callable[[str], int] = lambda p: shutil.disk_usage(p).free) -> tuple[list[Alert], list[str]]:
     """(alerts, notes). Notes say what could not be checked (a missing cache, an unreadable disk); they are not alerts."""
     rules = rules or load_rules()
@@ -332,6 +337,14 @@ def scan(now: dt.datetime, *, since: dt.timedelta = dt.timedelta(hours=24), audi
 
     for name, message in sync_marker.stale(now, path=qdrant_marker, max_days=qdrant_stale_days):
         add(Alert(f"qdrant_stale:{name}:{today.isoformat()}", "qdrant_stale", "warning", message))
+
+    # 4c. staleness watchdog: a critical stage whose last success has aged past its SLA (engagement refresh, drafting, scheduled posting).
+    # Complements the qdrant_stale check above (the fourth such stage) and the rate alarms: this catches a stage that stopped producing at all.
+    from . import social_engagement, social_staleness
+
+    snaps = social_engagement.read_snapshots(engagement_file or settings.SOCIAL_ENGAGEMENT_LOG)
+    for s in social_staleness.stale_stages(now, ledger=ledger, engagement_snaps=snaps, manual_ids=manual_ids, paused=paused, slas=stage_slas):
+        add(Alert(f"stage_stale:{s.stage}:{today.isoformat()}", "stage_stale", "warning", s.message))
 
     # 5. disks
     for root, gb, level in DISK_MIN_GB:

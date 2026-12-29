@@ -17,7 +17,7 @@ from bio_automation.social import Ledger
 from bio_automation.social_rules import Audit
 from bio_automation.social_selfcheck import FAIL, OK, WARN, GB
 
-NAMES = ["rules", "extensions", "themes", "ledger", "audit", "secret-scan", "bluesky-session", "gallery-index", "qdrant-sync", "taxonomy", "approved-drafts", "pending-quality", "pause", "script-drift",
+NAMES = ["rules", "extensions", "themes", "ledger", "audit", "secret-scan", "bluesky-session", "gallery-index", "qdrant-sync", "stage-staleness", "taxonomy", "approved-drafts", "pending-quality", "pause", "script-drift",
          "disk-system", "disk-data"]
 
 
@@ -88,6 +88,25 @@ class TestHealthy:
         assert social_selfcheck.worst([c("a", OK, ""), c("b", WARN, ""), c("c", OK, "")]) == WARN
         assert social_selfcheck.worst([c("a", WARN, ""), c("b", FAIL, ""), c("c", OK, "")]) == FAIL
         assert social_selfcheck.worst([]) == OK
+
+
+# ----------------------------------------------------------------------------------------------------------------------- stage staleness
+
+class TestStageStaleness:
+    OK_MESSAGE = "engagement refresh, drafting and scheduled posting each produced a success within their SLA"
+
+    def _check(self, now):
+        return {c.name: c for c in social_selfcheck.run_checks(now=now, drives={"system": Path("C:/sys"), "data": Path("D:/data")},
+                                                               free=lambda p: 100 * GB)}["stage-staleness"]
+
+    def test_a_recent_draft_is_ok(self, world):
+        c = self._check(NOW)                                       # World drafted two drafts ~2 days before NOW: under the 3-day limit
+        assert (c.level, c.message) == (OK, self.OK_MESSAGE)
+
+    def test_an_old_draft_warns(self, world):
+        c = self._check(NOW + dt.timedelta(days=10))               # the same drafts are now ~12 days old
+        assert c.level == WARN
+        assert c.message.startswith("drafting last succeeded 12.0 days ago")
 
 
 # ----------------------------------------------------------------------------------------------------------------------- rules, themes
@@ -454,6 +473,7 @@ def plenty_of_disk(world, monkeypatch):
     world.set_index({"a/1.jpg": 1, "a/2.jpg": 2, "a/3.jpg": 3}, age_days=1)
     for sync in sync_marker.NAMES:
         sync_marker.record(sync, now=world.clock)
+    world.ledger.append("drafted", "2026-10-obs1", obs_id=1, month="2026-10", now=world.clock)   # a fresh drafting success, so the stage-staleness check is not stale against the real clock
 
 
 def command(monkeypatch, capsys, *argv):
