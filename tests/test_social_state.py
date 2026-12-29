@@ -552,9 +552,8 @@ class TestRetention:
 class TestDailyBackupHook:
     @pytest.fixture(autouse=True)
     def _frozen_clock(self, monkeypatch):
-        """Freeze the clock the once-a-day guard stamps backups with, so the guard's 'today' and the backup folder name share one timezone.
-        Without this the test reads 'today' off the machine's local clock while the guard stamps with settings.LOCAL_TZ; when the two land on
-        different calendar dates (e.g. a UTC CI runner against the default America/New_York), the guard never matches and the backup is made twice."""
+        """Pin the wall clock so the backup folder names are deterministic. The hook stamps the backup with ctx["today"] (daily_backup), so the
+        once-a-day guard is correct on any machine regardless of this clock; freezing it only fixes the time-of-day half of the folder name."""
         now = dt.datetime(2026, 10, 21, 12, 0, tzinfo=settings.LOCAL_TZ)
         monkeypatch.setattr(social_state, "_now", lambda: now)
         self.now, self.today = now, now.date()
@@ -569,6 +568,18 @@ class TestDailyBackupHook:
         assert len(social_state.backups()) == 1
         social_state.daily_backup(self.ctx(day))
         assert len(social_state.backups()) == 1
+        assert [r["event"] for r in logged()] == ["backup_made"]
+
+    def test_the_backup_is_stamped_with_the_run_date_not_the_wall_clock(self):
+        """The once-a-day guard holds even when ctx["today"] is a different calendar day from the machine clock (a --date run, a midnight
+        rollover): the backup carries the run's date, so the second run of that date finds it and does not back up again."""
+        seed_files()
+        run_day = dt.date(2020, 1, 1)                               # far from the frozen wall clock (2026-10-21), as a --date run would be
+        social_state.daily_backup(self.ctx(run_day))
+        social_state.daily_backup(self.ctx(run_day))
+        folders = social_state.backups()
+        assert len(folders) == 1
+        assert folders[0].name.startswith("20200101-")             # the run date, not the wall-clock 20261021
         assert [r["event"] for r in logged()] == ["backup_made"]
 
     def test_a_backup_from_yesterday_does_not_count(self):
@@ -602,10 +613,9 @@ class TestDailyBackupHook:
 class TestRestoreCheckHook:
     @pytest.fixture(autouse=True)
     def _frozen_clock(self, monkeypatch):
-        """Freeze both clocks the once-a-day guard uses -- the one restore_check stamps with (social_state._now) and the one that timestamps the
-        restore-check marker (sync_marker.record's default) -- so the guard's 'today' and the marker share one timezone. Without this the test reads
-        'today' off the machine's local clock while the marker is written in settings.LOCAL_TZ; when the two land on different calendar dates (e.g. a
-        UTC CI runner against the default America/New_York), the guard never matches and the check runs twice."""
+        """Pin the wall clock so the restore-check timestamps are deterministic (social_state._now for the staleness age, and sync_marker.record's
+        default for any marker this test writes directly). The hook stamps the marker with ctx["today"] (restore_check_maintenance), so the once-a-day
+        guard is correct on any machine regardless of these clocks; freezing them only fixes the time-of-day half of the stamps."""
         from bio_automation import sync_marker
 
         now = dt.datetime(2026, 10, 21, 12, 0, tzinfo=settings.LOCAL_TZ)
@@ -629,6 +639,18 @@ class TestRestoreCheckHook:
         assert [r["event"] for r in logged() if r["event"].startswith("restore_check")] == ["restore_check"]
         assert self.marker()["ok"] is True
         social_state.restore_check_maintenance(self.ctx(day))
+        assert [r["event"] for r in logged() if r["event"].startswith("restore_check")] == ["restore_check"]   # still just the one run
+
+    def test_the_marker_is_stamped_with_the_run_date_not_the_wall_clock(self):
+        """The once-a-day guard holds even when ctx["today"] is a different calendar day from the machine clock (a --date run, a midnight
+        rollover): the marker carries the run's date, so the second run of that date finds it and does not check again."""
+        seed_files()
+        social_state.make_backup(now=self.now)                     # fresh (stamped at the frozen wall clock), so restore_check is ok, not stale
+        run_day = dt.date(2020, 1, 1)                              # far from the frozen wall clock (2026-10-21), as a --date run would be
+        social_state.restore_check_maintenance(self.ctx(run_day))
+        assert self.marker()["at"][:10] == "2020-01-01"           # the run date, not the wall-clock 2026-10-21
+        assert [r["event"] for r in logged() if r["event"].startswith("restore_check")] == ["restore_check"]
+        social_state.restore_check_maintenance(self.ctx(run_day))
         assert [r["event"] for r in logged() if r["event"].startswith("restore_check")] == ["restore_check"]   # still just the one run
 
     def test_a_check_from_yesterday_runs_again_today(self):
