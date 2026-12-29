@@ -126,15 +126,20 @@ def _exiftool_run(exe: str, args: list[str]) -> bytes:
     overran Windows' ~32 KiB command-line limit, so CreateProcess failed with
     ERROR_FILENAME_EXCED_RANGE, which Python surfaces as FileNotFoundError [WinError 206] -- the
     bug that left the index stale. exiftool reads one argument per line from stdin, so the command
-    line stays `exiftool -@ -` no matter how many (or how long) the paths in a chunk are."""
+    line stays `exiftool -@ -` no matter how many (or how long) the paths in a chunk are.
+
+    No `check=True`: one unreadable file (missing, locked, corrupt) makes exiftool exit non-zero,
+    and a ~400-file chunk must not die for the sake of one bad file. read_labels asks for `-Error`
+    and drops the error records, so a skipped file is a miss (empty label) -- same as social.read_titles."""
     stdin = "\n".join(args).encode("utf-8")
-    return subprocess.run([exe, "-@", "-"], input=stdin, capture_output=True, check=True).stdout
+    return subprocess.run([exe, "-@", "-"], input=stdin, capture_output=True).stdout
 
 
 def read_labels(paths: list[Path], *, run: Callable[[list[str]], bytes] | None = None, exiftool: str | None = None,
                 chunk: int = EXIFTOOL_CHUNK) -> dict[Path, dict]:
     """{path: {title, caption, keywords}} read back from the files (XMP-dc Title, IPTC Caption-Abstract and Keywords), `chunk` files per
-    exiftool call instead of one process per file."""
+    exiftool call instead of one process per file. A file exiftool could not read (missing, locked, corrupt: a record carrying an Error) is
+    dropped, so its entry is the empty label -- one bad file never fails the chunk."""
     if run is None:
         from .inat_stock import _exiftool_binary
 
@@ -144,9 +149,9 @@ def read_labels(paths: list[Path], *, run: Callable[[list[str]], bytes] | None =
     out: dict[Path, dict] = {}
     for i in range(0, len(paths), chunk):
         part = paths[i:i + chunk]
-        rows = json.loads(run(["-j", "-charset", "utf8", "-charset", "iptc=UTF8", "-XMP-dc:Title", "-IPTC:Caption-Abstract", "-IPTC:Keywords",
-                               *map(str, part)]).decode("utf-8"))
-        by_file = {os.path.normcase(os.path.normpath(r["SourceFile"])): r for r in rows}
+        rows = json.loads(run(["-j", "-charset", "utf8", "-charset", "filename=utf8", "-charset", "iptc=UTF8", "-XMP-dc:Title",
+                               "-IPTC:Caption-Abstract", "-IPTC:Keywords", "-Error", *map(str, part)]).decode("utf-8"))
+        by_file = {os.path.normcase(os.path.normpath(r["SourceFile"])): r for r in rows if not r.get("Error")}
         for p in part:
             d = by_file.get(os.path.normcase(os.path.normpath(str(p)))) or {}
             kw = d.get("Keywords") or []
