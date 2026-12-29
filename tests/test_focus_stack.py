@@ -76,14 +76,20 @@ class TestRunFocusStackSuccess:
     def setup_method(self):
         FakePopen.instances = []
 
-    def test_builds_exact_command_with_sorted_images_and_output_flag(self, tmp_path):
+    def test_builds_exact_command_with_short_links_and_runs_from_the_link_dir(self, tmp_path):
+        """The binary is handed short, zero-padded, index-named links (in sorted
+        frame order) and run from the link dir, not the frames' own paths -- see
+        the deep-stack regression test below for why."""
         binary = _make_binary(tmp_path)
         frames_dir = tmp_path / "frames"
         _make_frames(frames_dir, "b.tif", "a.tif")  # written out of order
         output_path = frames_dir / OUTPUT_NAME
+        staged = {}
 
         def factory(cmd, **kwargs):
             fake = FakePopen(cmd, returncode=0, **kwargs)
+            # The links are real and present on disk while the process runs.
+            staged["listing"] = sorted(p.name for p in Path(kwargs["cwd"]).iterdir())
             output_path.write_bytes(b"stacked")
             return fake
 
@@ -93,14 +99,18 @@ class TestRunFocusStackSuccess:
         proc = FakePopen.instances[0]
         assert proc.cmd == [
             str(binary),
-            str(frames_dir / "a.tif"),
-            str(frames_dir / "b.tif"),
+            "0.tif",  # a.tif, sorted first -> index 0
+            "1.tif",  # b.tif            -> index 1
             f"--output={output_path}",
         ]
+        assert proc.kwargs["cwd"] == str(frames_dir / focus_stack.LINK_DIR_NAME)
+        assert staged["listing"] == ["0.tif", "1.tif"]  # real links staged, in order
         assert proc.kwargs["stdout"] == subprocess.PIPE
         assert proc.kwargs["stderr"] == subprocess.STDOUT
         assert proc.kwargs["text"] is True
         assert result == output_path
+        # scratch dir is removed after the run
+        assert not (frames_dir / focus_stack.LINK_DIR_NAME).exists()
 
     def test_excludes_leftover_output_file_from_a_prior_run_from_input_images(self, tmp_path):
         """A leftover OUTPUT_NAME file from a crashed/old run in the same
@@ -112,22 +122,25 @@ class TestRunFocusStackSuccess:
         _make_frames(frames_dir, "a.tif", "b.tif")
         leftover = frames_dir / OUTPUT_NAME
         leftover.write_bytes(b"stale-output-from-a-prior-run")
+        staged = {}
 
         def factory(cmd, **kwargs):
             fake = FakePopen(cmd, returncode=0, **kwargs)
+            staged["listing"] = sorted(p.name for p in Path(kwargs["cwd"]).iterdir())
             leftover.write_bytes(b"freshly-stacked")
             return fake
 
         run_focus_stack(frames_dir, binary=binary, popen=factory)
 
         proc = FakePopen.instances[0]
-        assert str(leftover) not in proc.cmd[:-1]  # never passed as an input frame
         assert proc.cmd == [
             str(binary),
-            str(frames_dir / "a.tif"),
-            str(frames_dir / "b.tif"),
+            "0.tif",  # a.tif
+            "1.tif",  # b.tif
             f"--output={leftover}",
         ]
+        # exactly two links staged -- the leftover output was never ingested
+        assert staged["listing"] == ["0.tif", "1.tif"]
 
     def test_extra_args_are_appended_after_the_output_flag(self, tmp_path):
         binary = _make_binary(tmp_path)
@@ -146,11 +159,77 @@ class TestRunFocusStackSuccess:
         proc = FakePopen.instances[0]
         assert proc.cmd == [
             str(binary),
-            str(frames_dir / "a.tif"),
+            "0.tif",  # the single frame -> 1-digit index
             f"--output={output_path}",
             "--no-opencl",
             "--consistency=0",
         ]
+
+    def test_a_deep_stack_keeps_the_command_line_bounded_regardless_of_path_length(self, tmp_path):
+        """Regression (WinError 206): focus-stack takes every frame as a
+        positional argument and has no response-file/stdin way to receive the
+        list, and a focus stack must be merged in one process, so the frames can
+        be neither moved off argv nor chunked. A deep macro stack of long cache
+        paths splatted as argv overran Windows' ~32 KiB CreateProcess limit and
+        raised FileNotFoundError [WinError 206]. Staging short-named links keeps
+        the command line tiny no matter how long the source paths are."""
+        binary = _make_binary(tmp_path)
+        # A long folder name AND long per-frame names: splatting the real paths
+        # would overrun the limit; the fix must not.
+        frames_dir = tmp_path / "a_very_deeply_nested_darkroom_cache_folder_for_one_macro_subject"
+        long_names = [
+            f"DSC_{i:05d}_P1030000_enhanced_isoadj_ghostbuster_v2_stacked_q95_2048px_frame.tif"
+            for i in range(300)
+        ]
+        images = _make_frames(frames_dir, *long_names)
+        output_path = frames_dir / OUTPUT_NAME
+
+        def factory(cmd, **kwargs):
+            fake = FakePopen(cmd, returncode=0, **kwargs)
+            output_path.write_bytes(b"stacked")
+            return fake
+
+        run_focus_stack(frames_dir, binary=binary, popen=factory)
+
+        proc = FakePopen.instances[0]
+        frame_args = proc.cmd[1:-1]  # between the binary and the --output flag
+        # 300 frames -> 3-digit zero-padded index links, in staging order, not
+        # the long source basenames.
+        assert frame_args == [f"{i:03d}.tif" for i in range(300)]
+        assert proc.kwargs["cwd"] == str(frames_dir / focus_stack.LINK_DIR_NAME)
+
+        # The naive argv (every full source path) would have overrun Windows'
+        # limit; the staged command line is an order of magnitude under it.
+        naive_cmdline = sum(len(str(p)) + 1 for p in images)
+        staged_cmdline = sum(len(a) + 1 for a in proc.cmd)
+        assert naive_cmdline > 32767   # the bug this fixes
+        assert staged_cmdline < 8192   # the fix: bounded, independent of path length
+
+    def test_a_small_stack_takes_the_identical_bounded_short_link_path(self, tmp_path):
+        """Positive twin to the deep-stack regression: the small case goes
+        through the exact same staging (short-named links, run from the link
+        dir, bounded argv), so the bound above is the design and not an input
+        size that merely happened to fit on the command line."""
+        binary = _make_binary(tmp_path)
+        frames_dir = tmp_path / "frames"
+        images = _make_frames(frames_dir, "b.tif", "a.tif")
+        output_path = frames_dir / OUTPUT_NAME
+
+        def factory(cmd, **kwargs):
+            fake = FakePopen(cmd, returncode=0, **kwargs)
+            output_path.write_bytes(b"stacked")
+            return fake
+
+        run_focus_stack(frames_dir, binary=binary, popen=factory)
+
+        proc = FakePopen.instances[0]
+        frame_args = proc.cmd[1:-1]
+        assert frame_args == ["0.tif", "1.tif"]  # 2 frames -> 1-digit indices
+        assert proc.kwargs["cwd"] == str(frames_dir / focus_stack.LINK_DIR_NAME)
+        naive_cmdline = sum(len(str(p)) + 1 for p in images)
+        staged_cmdline = sum(len(a) + 1 for a in proc.cmd)
+        assert naive_cmdline < 32767   # the small case fits even naively ...
+        assert staged_cmdline < 8192   # ... yet still takes the same bounded path
 
 
 # ---------------------------------------------------------------------------
