@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -189,6 +191,54 @@ class TestSources:
         assert [len([a for a in c if a.endswith(".jpg")]) for c in calls] == [2, 2, 1]
         assert out[paths[0]] == {"title": "12345", "caption": "c a.jpg", "keywords": ["a", "true"]}
         assert out[paths[1]]["keywords"] == ["single"]
+
+    def test_a_whole_chunk_of_paths_rides_stdin_so_the_command_line_never_overruns(self, monkeypatch):
+        # Regression: as the gallery grew, a 400-path chunk as argv (~42 KiB) overran Windows'
+        # command-line limit and raised FileNotFoundError [WinError 206], leaving the index stale.
+        # The default runner must put the paths on exiftool's stdin (-@ -), keeping argv constant.
+        seen = {}
+
+        def fake_run(cmd, **kwargs):                              # records the call; returns exiftool-shaped JSON from the stdin args
+            seen["cmd"] = cmd
+            seen["args"] = kwargs["input"].decode("utf-8").split("\n")
+            files = [a for a in seen["args"] if a.endswith(".jpg")]
+            rows = [{"SourceFile": f, "Title": f"T{Path(f).stem}", "Caption-Abstract": "c", "Keywords": [Path(f).stem]} for f in files]
+            result = MagicMock()
+            result.stdout = json.dumps(rows).encode("utf-8")
+            return result
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        paths = [Path(f"D:/bio-cache/photos/darkroom/gallery/2026-07-{(i % 28) + 1:02d}/"
+                      f"DSC_{i:05d}_P1030000_enhanced_isoa_ghqv2_stock_q95_2048.jpg") for i in range(400)]
+        out = qdrant_obs.read_labels(paths, exiftool="exiftool", chunk=400)
+
+        assert seen["cmd"] == ["exiftool", "-@", "-"]            # the whole chunk is on stdin; argv does not grow with the file count
+        assert seen["args"] == ["-j", "-charset", "utf8", "-charset", "iptc=UTF8", "-XMP-dc:Title", "-IPTC:Caption-Abstract",
+                                "-IPTC:Keywords", *[str(p) for p in paths]]
+        assert out[paths[0]] == {"title": f"T{paths[0].stem}", "caption": "c", "keywords": [paths[0].stem]}
+        assert out[paths[399]] == {"title": f"T{paths[399].stem}", "caption": "c", "keywords": [paths[399].stem]}
+
+    def test_a_two_file_chunk_rides_the_same_stdin_runner(self, monkeypatch):
+        # Positive twin: the small case takes the identical stdin path, so the big-chunk assertion
+        # above is the runner's design, not an input size that happened to fit on the command line.
+        seen = {}
+
+        def fake_run(cmd, **kwargs):
+            seen["cmd"] = cmd
+            seen["args"] = kwargs["input"].decode("utf-8").split("\n")
+            files = [a for a in seen["args"] if a.endswith(".jpg")]
+            result = MagicMock()
+            result.stdout = json.dumps([{"SourceFile": f, "Title": "t", "Caption-Abstract": "c", "Keywords": ["k"]} for f in files]).encode("utf-8")
+            return result
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        paths = [Path("D:/g/one.jpg"), Path("D:/g/two.jpg")]
+        out = qdrant_obs.read_labels(paths, exiftool="exiftool", chunk=400)
+
+        assert seen["cmd"] == ["exiftool", "-@", "-"]
+        assert seen["args"] == ["-j", "-charset", "utf8", "-charset", "iptc=UTF8", "-XMP-dc:Title", "-IPTC:Caption-Abstract",
+                                "-IPTC:Keywords", str(paths[0]), str(paths[1])]
+        assert out[paths[0]] == {"title": "t", "caption": "c", "keywords": ["k"]}
 
     def test_inat_is_fetched_in_chunks_cached_and_a_missing_observation_is_marked_not_refetched(self, tmp_path):
         calls = []

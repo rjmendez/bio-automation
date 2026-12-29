@@ -119,6 +119,18 @@ def point_id(rel: str) -> str:
 
 # --------------------------------------------------------------------------------------------------- the data
 
+def _exiftool_run(exe: str, args: list[str]) -> bytes:
+    """Run exiftool with its arguments fed on stdin (`-@ -`), never on the command line.
+
+    One chunk is up to EXIFTOOL_CHUNK gallery paths. As the gallery grew, those paths as argv
+    overran Windows' ~32 KiB command-line limit, so CreateProcess failed with
+    ERROR_FILENAME_EXCED_RANGE, which Python surfaces as FileNotFoundError [WinError 206] -- the
+    bug that left the index stale. exiftool reads one argument per line from stdin, so the command
+    line stays `exiftool -@ -` no matter how many (or how long) the paths in a chunk are."""
+    stdin = "\n".join(args).encode("utf-8")
+    return subprocess.run([exe, "-@", "-"], input=stdin, capture_output=True, check=True).stdout
+
+
 def read_labels(paths: list[Path], *, run: Callable[[list[str]], bytes] | None = None, exiftool: str | None = None,
                 chunk: int = EXIFTOOL_CHUNK) -> dict[Path, dict]:
     """{path: {title, caption, keywords}} read back from the files (XMP-dc Title, IPTC Caption-Abstract and Keywords), `chunk` files per
@@ -127,7 +139,7 @@ def read_labels(paths: list[Path], *, run: Callable[[list[str]], bytes] | None =
         from .inat_stock import _exiftool_binary
 
         exe = exiftool or _exiftool_binary()
-        run = lambda args: subprocess.run([exe, *args], capture_output=True, check=True).stdout
+        run = lambda args: _exiftool_run(exe, args)
     text = lambda v: "true" if v is True else "false" if v is False else str(v)        # exiftool's json turns "true" and digits into non-text
     out: dict[Path, dict] = {}
     for i in range(0, len(paths), chunk):
