@@ -370,3 +370,19 @@ class TestThemedDraftsTakeTheLockAndHonourTheWithdrawalCap:
         w.draft([MONDAY], WED, 7, pick_model=lambda: "vis:1")
         (rec,) = [r for r in w.ledger.records() if r["draft_id"] == "2026-10-26-mushroom-monday"]
         assert sorted(rec["obs_ids"]) == [1, 2, 3, 4]
+
+
+class TestThemedGpuWait:
+    def test_the_waiter_runs_with_the_model_before_a_themed_draft(self, tmp_path):
+        w = World(tmp_path)
+        seen = []
+        report = w.draft([MONDAY], WED, 7, pick_model=lambda: "vis:1", ensure_gpu=lambda m: seen.append((m, len(w.describe.calls))))
+        assert report["drafted"] == ["2026-10-26-mushroom-monday"]
+        assert seen == [("vis:1", 0)]                            # one wait, with the model, before any alt text
+
+    def test_nothing_to_draft_never_waits_for_the_gpu(self, tmp_path):
+        w = World(tmp_path)
+        seen = []
+        report = w.draft([TUESDAY], dt.date(2026, 10, 26), 1, pick_model=lambda: "vis:1", ensure_gpu=lambda m: seen.append(m))
+        assert report == {"drafted": [], "skipped": {}, "short": {}}    # Monday carries no Tuesday theme: nothing is drafted
+        assert seen == []                                        # so no model loads and the GPU is never waited on

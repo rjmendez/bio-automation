@@ -217,6 +217,10 @@ VISION_NUM_CTX = int(env("BIO_VISION_NUM_CTX", 4096))             # context the 
 # model loads beside a resident text model instead of stalling. Left unset, Ollama reserves the model's full context (32k) x OLLAMA_NUM_PARALLEL,
 # which does not fit on the GPU next to the pinned gen model, so the load hangs to the request timeout. One image + a short alt-text prompt and
 # answer need far less; 4096 is ample.
+VISION_GPU_WAIT_S = env_float("BIO_VISION_GPU_WAIT_S", 600)      # how long a drafting run waits for the vision model to land wholly on the GPU
+# before it refuses. The GPUs are shared with other Ollama instances (a governor's resident models can fill them), so a slot may be busy for a
+# while; drafting is a scheduled batch, so waiting for a slot beats failing the run. CPU inference is never accepted, however long the wait.
+VISION_GPU_POLL_S = env_float("BIO_VISION_GPU_POLL_S", 6)        # how often, during that wait, it retries the load and re-checks placement
 
 # --- disk guard (disk_guard.py): workers PAUSE (poll, audit, resume) instead of failing mid-write when a drive drops under its floor
 DISK_GUARD_SYSTEM_MIN_GB = env_float("BIO_DISK_GUARD_SYSTEM_MIN_GB", 15)    # the system drive (C:)

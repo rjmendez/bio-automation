@@ -926,7 +926,7 @@ def cmd_social_draft(args: argparse.Namespace) -> int:
     import datetime as dt
     import json
 
-    from .social import Ledger, RejectBudget, draft_month, inat_photo_candidates, load_index, withdraw_small
+    from .social import GpuBusyError, Ledger, RejectBudget, _ensure_on_gpu, draft_month, inat_photo_candidates, load_index, withdraw_small
     from .social_rules import Audit, load_rules
 
     today = dt.date.fromisoformat(args.date) if args.date else dt.datetime.now(settings.LOCAL_TZ).date()
@@ -940,13 +940,16 @@ def cmd_social_draft(args: argparse.Namespace) -> int:
         local = inat_photo_candidates(min_edge=min_edge, exclude=gallery_obs) if rules.on("lower_quality_photos") else {}
         withdrawn = withdraw_small(ledger, drafts_dir, min_edge=min_edge, audit=Audit()) if rules.on("lower_quality_photos") else []
         rejects = RejectBudget()                                      # one budget of draft-hook rejects for the themed and the ordinary drafting
-        if rules.on("themes") and not args.no_themes:                 # themed posts first: their observations are then off the table for the rest
-            report = {"themes": _draft_themes(index, ledger, today, Path(args.gallery_dir), drafts_dir, rules, local, rejects)}
-            report.update(draft_month(index, ledger, today=today, gallery_dir=Path(args.gallery_dir), drafts_dir=drafts_dir,
-                                      keep_pending=args.keep_pending, rules=rules, local=local, rejects=rejects))
-        else:
-            report = draft_month(index, ledger, today=today, gallery_dir=Path(args.gallery_dir), drafts_dir=drafts_dir, keep_pending=args.keep_pending,
-                                 rules=rules, local=local, rejects=rejects)
+        try:
+            if rules.on("themes") and not args.no_themes:             # themed posts first: their observations are then off the table for the rest
+                report = {"themes": _draft_themes(index, ledger, today, Path(args.gallery_dir), drafts_dir, rules, local, rejects, ensure_gpu=_ensure_on_gpu)}
+                report.update(draft_month(index, ledger, today=today, gallery_dir=Path(args.gallery_dir), drafts_dir=drafts_dir,
+                                          keep_pending=args.keep_pending, rules=rules, local=local, rejects=rejects, ensure_gpu=_ensure_on_gpu))
+            else:
+                report = draft_month(index, ledger, today=today, gallery_dir=Path(args.gallery_dir), drafts_dir=drafts_dir, keep_pending=args.keep_pending,
+                                     rules=rules, local=local, rejects=rejects, ensure_gpu=_ensure_on_gpu)
+        except GpuBusyError as e:                                     # the shared GPUs stayed busy this run: defer, do not fail. A lasting drought shows up in the throughput alarm, not as a per-run error
+            report = {"deferred": str(e)}
         report["local_photos"] = len(local)
         report["withdrawn"] = withdrawn
         print(json.dumps(report, indent=2))
@@ -965,13 +968,13 @@ def _taxonomy(index: dict, local: dict | None = None) -> dict:
     return tax
 
 
-def _draft_themes(index: dict, ledger, today, gallery_dir: Path, drafts_dir: Path, rules, local: dict, rejects=None) -> dict:
+def _draft_themes(index: dict, ledger, today, gallery_dir: Path, drafts_dir: Path, rules, local: dict, rejects=None, ensure_gpu=None) -> dict:
     from . import themes
     from .social import draft_themes
 
     return draft_themes(index, ledger, _taxonomy(index, local if rules.on("lower_quality_photos") else None), themes.load_themes(), today=today,
                         days_ahead=settings.SOCIAL_THEME_DAYS_AHEAD, gallery_dir=gallery_dir, drafts_dir=drafts_dir, rules=rules, local=local,
-                        rejects=rejects, per_day=settings.SOCIAL_THEMED_PER_DAY)
+                        rejects=rejects, per_day=settings.SOCIAL_THEMED_PER_DAY, ensure_gpu=ensure_gpu)
 
 
 def cmd_social_rules(args: argparse.Namespace) -> int:
