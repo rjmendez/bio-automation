@@ -1334,7 +1334,7 @@ class TestStyleWiring:
     def test_embedder_refuses_cpu_inference(self, tmp_path, monkeypatch):
         monkeypatch.setenv("BIO_EMBED_MODEL", "emb:1")
         _, embed = social.embedder(api=RecordingEmbedApi(vram=40))
-        with pytest.raises(VisionError, match=r"emb:1 is not fully on the GPU"):
+        with pytest.raises(social.GpuBusyError, match=r"emb:1 is not fully on the GPU"):   # GpuBusyError (not a plain VisionError) so the drafter defers the run instead of failing it
             embed(["a"])
         _, embed = social.embedder(api=RecordingEmbedApi(vram=100))
         assert embed(["abc"]) == [[3.0]]
@@ -2053,6 +2053,18 @@ class TestDraftMonthGpuWait:
                                keep_pending=1, model="vis:1", fetch=RecordingFetch({1: observation(1)}), read_label=labels,
                                describe_fn=desc, pick_model=no_model, style_source=lambda: None, ensure_gpu=refuse)
         assert desc.calls == []                                  # gated before any inference
+
+    def test_nothing_eligible_to_draft_never_waits_on_the_gpu(self, tmp_path):
+        seen = []
+
+        def no_style():
+            raise AssertionError("the style/embed model must not load when nothing is eligible to draft")
+
+        report = social.draft_month({"files": {}}, Ledger(tmp_path / "l.jsonl"), today=dt.date(2026, 10, 21),   # empty index: the queue wants a draft but nothing is eligible
+                                    gallery_dir=tmp_path / "g", drafts_dir=tmp_path / "d", keep_pending=1, model="vis:1",
+                                    pick_model=no_model, style_source=no_style, ensure_gpu=lambda m: seen.append(m))
+        assert report["drafted"] == [] and report["pending"] == 0    # need > 0 (an empty queue wants one) yet there is nothing to draft
+        assert seen == []                                            # so no GPU wait and no model load — the positive twin above waits with ("vis:1", 0)
 
 
 class TestSocialDraftDefersOnBusyGpu:

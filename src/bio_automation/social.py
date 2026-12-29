@@ -672,15 +672,17 @@ def vision_model(*, api: Callable = _ollama, pool_file: Path | None = None) -> s
     return pool_model("vision", settings.VISION_MODEL_ENV, api=api, pool_file=pool_file)
 
 
-def _require_gpu(model: str, api: Callable) -> None:
+def _require_gpu(model: str, api: Callable, *, error: type[VisionError] = VisionError) -> None:
+    """Raise `error` unless Ollama holds `model` wholly on the GPU; CPU inference is never accepted. A caller that can defer
+    and retry (the drafter, when the shared GPUs are busy) passes error=GpuBusyError, so it can tell contention from a real fault."""
     loaded = {m["name"]: m for m in api("/api/ps").get("models", [])}
     m = loaded.get(model)
     if m is None or m.get("size_vram", 0) < m.get("size", 0):
-        raise VisionError(f"{model} is not fully on the GPU (loaded: {m and (m.get('size_vram'), m.get('size'))}); refusing CPU inference")
+        raise error(f"{model} is not fully on the GPU (loaded: {m and (m.get('size_vram'), m.get('size'))}); refusing CPU inference")
 
 
 def _loaded_model(model: str, api: Callable) -> dict | None:
-    """Ollama's /api/ps entry for `model`, or None when it is not loaded."""
+    """Ollama's /api/ps entry for `model`, or None when it is not loaded; surfaces `api`'s own error (e.g. VisionError) if Ollama is unreachable."""
     return {m["name"]: m for m in api("/api/ps").get("models", [])}.get(model)
 
 
@@ -710,14 +712,15 @@ def _ensure_on_gpu(model: str, api: Callable = _ollama, *, wait_s: float | None 
 
 
 def embedder(*, api: Callable = _ollama, pool_file: Path | None = None) -> tuple[str, Callable[[list[str]], list[list[float]]]]:
-    """(model, embed(texts) -> vectors) with the pool's "embed" model on Ollama; GPU only, like the vision model."""
+    """(model, embed(texts) -> vectors) with the pool's "embed" model on Ollama; GPU only, like the vision model. embed() raises
+    GpuBusyError if the model is not wholly on the GPU (the shared GPUs are busy), so the drafter defers rather than fails that run."""
     model = pool_model("embed", settings.EMBED_MODEL_ENV, api=api, pool_file=pool_file)
 
     def embed(texts: list[str]) -> list[list[float]]:
         out = []
         for i in range(0, len(texts), EMBED_BATCH):   # one request with all 275 alt texts failed every time (2026-10-22); <= 128 worked
             out += api("/api/embed", {"model": model, "input": list(texts[i:i + EMBED_BATCH]), "keep_alive": "10m"}).get("embeddings") or []
-        _require_gpu(model, api)
+        _require_gpu(model, api, error=GpuBusyError)              # a busy shared GPU is a defer signal, not a fault: the drafter catches this and retries next run
         if len(out) != len(texts):
             raise VisionError(f"{model} returned {len(out)} embeddings for {len(texts)} texts")
         return out
@@ -1151,8 +1154,8 @@ def draft_month(index: dict, ledger: Ledger, *, today: dt.date, gallery_dir: Pat
     month_posting (only this month's drafts count as pending, an earlier month's expired), prints_first (observations with a print
     first), year_rotation (years take turns), skip_casual. The owner's alt-text style is required: style_source() (default: the saved
     profile + the pool's embed model) is loaded once, before any drafting; a missing profile raises and drafts nothing. ensure_gpu, when
-    given (the CLI passes _ensure_on_gpu), is called with the resolved model once there is work, to wait for it to be wholly on the GPU
-    before any inference; it raises rather than let a shared, busy GPU push the models to the CPU. prints
+    given (the CLI passes _ensure_on_gpu), is called with the resolved model once there are eligible candidates to draft (never when nothing is eligible), to wait for it to be wholly on the GPU
+    before any inference; it raises rather than let a shared, busy GPU push the models to the CPU; the style/embed model raises GpuBusyError likewise, so the CLI defers the run rather than failing it. prints
     ({obs_id: url}, default load_prints()) adds a print link to the observations it lists. Every decision goes to the audit log.
     Draft-hook rejects are capped (`rejects`, default MAX_DRAFT_REJECTS per call): the run stops there, audits draft_reject_cap and reports
     "reject_cap". Returns {"month", "pending", "drafted", "skipped"}."""
@@ -1190,9 +1193,6 @@ def draft_month(index: dict, ledger: Ledger, *, today: dt.date, gallery_dir: Pat
             years[o] = (v.get("observed_on") or "0000")[:4]
             from_local += 1
     model = model or pick_model()
-    if ensure_gpu is not None:                                 # the queue needs drafts: wait for a shared GPU slot before the models load
-        ensure_gpu(model)
-    style = (style_source or default_style)()
     fetch_photo = fetch_photo or default_photo_fetch(rules)
     order = order_candidates(cands, seen, seed=today.isoformat(), rotate_years=rules.on("year_rotation"), years=years)
     if rules.on("prints_first"):
@@ -1201,6 +1201,11 @@ def draft_month(index: dict, ledger: Ledger, *, today: dt.date, gallery_dir: Pat
                      rules=rules, audit=audit)                    # the hooks reorder the list in place
     audit.log("draft_run", month=month, pending=len(pending), keep_pending=keep_pending, need=need, candidates=len(cands), local_only=from_local,
               taken=len(seen), eligible=len(order), with_print=sum(1 for o in order if o in prints), rules=rules.snapshot())
+    if not order:                                                 # nothing eligible to draft: do not wait on a shared GPU or load the models
+        return report
+    if ensure_gpu is not None:                                    # drafts are due: wait for a shared GPU slot before the models load
+        ensure_gpu(model)
+    style = (style_source or default_style)()
     for obs_id in order:
         if len(report["drafted"]) >= need:
             break
