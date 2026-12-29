@@ -1342,15 +1342,16 @@ def draft_themes(index: dict, ledger: Ledger, taxonomy: dict[int, dict], themes:
                  prints: dict[int, str] | None = None, rules: Rules | None = None, audit: Audit | None = None,
                  local: dict[int, dict] | None = None, fetch_photo: Callable[[int], Path] | None = None,
                  rejects: RejectBudget | None = None, per_day: int = 1, ensure_gpu: Callable[[str], None] | None = None) -> dict:
-    """Prepare up to `per_day` themed posts of each of the next `days_ahead` days (today included): the weekday's first `per_day` enabled themes
-    (themes_for, rotated by week) that have no themed draft yet, each a themed post of
+    """Prepare up to `per_day` themed posts of each of the next `days_ahead` days (today included): the weekday's `per_day` enabled themes
+    (themes_for, rotated by week; the expected_likes rule then gives them a weighted rotation on the ISO week so a strong theme wins a scarce
+    slot more weeks while a weak one still surfaces -- see social_taste.rank_themes) that have no themed draft yet, each a themed post of
     up to 4 observations of the theme, one photo each (rules: theme_species_first = different species first, species-level IDs before
     coarse ones; prints_first = observations with a print first), none already taken. Nothing happens, and no vision model is loaded,
     when the `themes` rule is off or there is nothing to draft. ensure_gpu is like draft_month's: called with the model once there is a
     themed draft to make, to wait for the GPU before inference. Every decision goes to the audit log. Draft-hook rejects are capped like
     draft_month's (`rejects`, shared with it in one social-draft run): at the cap it stops, audits draft_reject_cap and reports "reject_cap".
     Returns {"drafted", "skipped", "short"}."""
-    from . import themes as themes_mod
+    from . import social_taste, themes as themes_mod
 
     _require_gates()
     rules, audit = rules or load_rules(), audit or Audit()
@@ -1370,7 +1371,10 @@ def draft_themes(index: dict, ledger: Ledger, taxonomy: dict[int, dict], themes:
     model = style = None
     for k in range(days_ahead):
         day = today + dt.timedelta(days=k)
-        for theme in themes_mod.themes_for(day, themes)[:per_day]:     # up to per_day themes a day, in the week's rotated order, each on different observations
+        day_themes = themes_mod.themes_for(day, themes)
+        if rules.on("expected_likes"):                                 # a weighted rotation on the ISO week: a strong theme leads a scarce slot more weeks, a weak one still surfaces; off or no history: the plain week rotation
+            day_themes = social_taste.rank_themes(day_themes, rules.value("expected_likes") or social_taste.DEFAULT_SHRINK, day.isocalendar()[1])
+        for theme in day_themes[:per_day]:                             # up to per_day themes a day, in this week's weighted turn, each on different observations
             if rejects.exhausted:
                 break
             if (day.isoformat(), theme.key) in have:

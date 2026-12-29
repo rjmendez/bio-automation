@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from test_social import PRINT, TZ, RecordingDescribe, RecordingFetch, RecordingSend, jpeg, labels, no_model, observation, rules_with
 
-from bio_automation import social, themes
+from bio_automation import settings, social, themes
 from bio_automation.social import Ledger, SkipObservation, SocialError
 from bio_automation.themes import Theme
 
@@ -161,6 +161,60 @@ class TestDraftThemes:
         mon_b = Theme("moth-monday", "Moth Monday", 0, ("MothMonday",), "🌙", {"order": ["Agaricales"]}, {})
         report = w.draft([mon_a, mon_b], MON, 1, per_day=1, pick_model=lambda: "vis:1")
         assert len(report["drafted"]) == 1 and report["drafted"][0] in ("2026-10-26-mushroom-monday", "2026-10-26-moth-monday")
+
+
+MON_A = Theme("mushroom-monday", "Mushroom Monday", 0, ("MushroomMonday",), "🍄", {"order": ["Agaricales"]}, {})
+MON_B = Theme("moth-monday", "Moth Monday", 0, ("MothMonday",), "🌙", {"order": ["Agaricales"]}, {})
+
+
+class TestEngagementAwareThemeSelection:
+    """When a weekday carries more themes than per_day slots, the engaging theme (empirical-Bayes over the engagement log) wins the slot,
+    not the week-rotation lead. Two themes, one Monday slot; only which engages differs between the twins."""
+
+    def snap(self, draft_id, theme, likes):
+        path = Path(settings.SOCIAL_ENGAGEMENT_LOG)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rec = {"uri": f"at://{draft_id}", "at": "2026-10-20T09:00:00-04:00", "draft_id": draft_id, "theme": theme,
+               "likeCount": likes, "repostCount": 0, "replyCount": 0, "quoteCount": 0}
+        with open(path, "a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(rec, sort_keys=True) + "\n")
+
+    def test_the_more_engaging_theme_takes_the_single_slot(self, tmp_path):
+        w = World(tmp_path, n=8)
+        for i in range(2):
+            self.snap(f"mush{i}", "mushroom-monday", 8)
+            self.snap(f"moth{i}", "moth-monday", 1)
+        report = w.draft([MON_A, MON_B], MON, 1, per_day=1, pick_model=lambda: "vis:1")
+        assert report["drafted"] == ["2026-10-26-mushroom-monday"]
+
+    def test_positive_twin_when_moth_monday_engages_more_it_takes_the_slot(self, tmp_path):
+        w = World(tmp_path, n=8)
+        for i in range(2):
+            self.snap(f"mush{i}", "mushroom-monday", 1)
+            self.snap(f"moth{i}", "moth-monday", 8)
+        report = w.draft([MON_A, MON_B], MON, 1, per_day=1, pick_model=lambda: "vis:1")
+        assert report["drafted"] == ["2026-10-26-moth-monday"]
+
+    def test_the_weak_theme_still_surfaces_on_its_rotation_week(self, tmp_path):
+        # The SAME mushroom-strong history as test_the_more_engaging_theme_takes_the_single_slot, but a Monday the weighted rotation hands to
+        # the weak theme: 2026-11-09 is ISO week 46, and the weight-3/weight-6 schedule leads moth-monday there (week 44 led mushroom). Proof
+        # end to end that "sink, not vanish" holds -- the weak theme is never starved.
+        w = World(tmp_path, n=8)
+        for i in range(2):
+            self.snap(f"mush{i}", "mushroom-monday", 8)
+            self.snap(f"moth{i}", "moth-monday", 1)
+        report = w.draft([MON_A, MON_B], dt.date(2026, 11, 9), 1, per_day=1, pick_model=lambda: "vis:1")
+        assert report["drafted"] == ["2026-11-09-moth-monday"]
+
+    def test_switched_off_the_rule_leaves_the_week_rotation_lead(self, tmp_path):
+        # expected_likes off: engagement is ignored and the week-rotation lead (themes_for) is drafted, whatever the engagement says.
+        w = World(tmp_path, n=8)
+        for i in range(2):
+            self.snap(f"mush{i}", "mushroom-monday", 1)
+            self.snap(f"moth{i}", "moth-monday", 8)
+        lead = themes.themes_for(MON, [MON_A, MON_B])[0].key
+        report = w.draft([MON_A, MON_B], MON, 1, per_day=1, pick_model=lambda: "vis:1", rules=rules_with(expected_likes=False))
+        assert report["drafted"] == [f"2026-10-26-{lead}"]
 
     def test_posted_rejected_and_pending_observations_are_left_out(self, tmp_path):
         w = World(tmp_path)
