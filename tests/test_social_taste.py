@@ -304,28 +304,63 @@ class TestExpectedLikes:
 
 
 class TestRankThemes:
-    """rank_themes: a weekday's competing themes reordered by per-theme empirical-Bayes engagement -- the SAME shrinkage expected_likes
-    applies to taxa, one term for the whole theme -- so a strong theme wins a scarce drafting slot; stable, and a no-op without history."""
+    """rank_themes: a weekday's competing themes as a deterministic weighted rotation keyed on the ISO week -- the SAME empirical-Bayes
+    shrinkage expected_likes applies to taxa, one weight per theme -- so a strong theme leads more weeks, a weak one still surfaces and none
+    is starved ("sink, not vanish"); a no-op (pure themes_for order) without history."""
 
     def themes(self, *keys):
         from bio_automation.themes import Theme
         return [Theme(k, k.title(), 1, (), "", {"order": ["X"]}, {}) for k in keys]
 
-    def test_the_more_engaging_theme_is_ordered_first(self, tmp_path):
-        snap("tx1", likes=8, theme="texture-tuesday")
-        snap("tx2", likes=8, theme="texture-tuesday")                    # texture mean 8
-        snap("bt1", likes=3, theme="beetle-tuesday")
-        snap("bt2", likes=3, theme="beetle-tuesday")                     # beetle mean 3; prior 5.5, k=1 -> texture 7.2, beetle 3.8
-        got = social_taste.rank_themes(self.themes("beetle-tuesday", "texture-tuesday"), 1)
-        assert [t.key for t in got] == ["texture-tuesday", "beetle-tuesday"]
+    def strong_texture(self):
+        """Engagement history making texture weight 8, beetle weight 3 (k=1): prior 6.4, texture EB 7.68, beetle EB 3.2."""
+        for i in range(4):
+            snap(f"tx{i}", likes=8, theme="texture-tuesday")
+        snap("bt", likes=0, theme="beetle-tuesday")
 
-    def test_positive_twin_when_beetle_engages_more_it_is_ordered_first(self, tmp_path):
-        snap("tx1", likes=3, theme="texture-tuesday")
-        snap("tx2", likes=3, theme="texture-tuesday")
-        snap("bt1", likes=8, theme="beetle-tuesday")
-        snap("bt2", likes=8, theme="beetle-tuesday")                     # mirror image: beetle 7.2, texture 3.8
-        got = social_taste.rank_themes(self.themes("beetle-tuesday", "texture-tuesday"), 1)
-        assert [t.key for t in got] == ["beetle-tuesday", "texture-tuesday"]
+    def test_the_smooth_weighted_schedule_spreads_the_weights_without_clumping(self):
+        # the owner's worked example: beetle 3, texture 8 over an 11-week cycle; texture recurs evenly, beetle lands at 1, 5, 9.
+        assert social_taste._weighted_schedule([("beetle", 3), ("texture", 8)]) == [
+            "texture", "beetle", "texture", "texture", "texture", "beetle", "texture", "texture", "texture", "beetle", "texture"]
+
+    def test_the_strong_theme_leads_most_weeks_and_the_weak_one_still_surfaces(self, tmp_path):
+        self.strong_texture()
+        t = social_taste._theme_table(1)
+        assert social_taste._theme_weight(t, "texture-tuesday") == 8 and social_taste._theme_weight(t, "beetle-tuesday") == 3
+        ts = self.themes("beetle-tuesday", "texture-tuesday")
+        leads = [social_taste.rank_themes(ts, 1, w)[0].key for w in range(11)]
+        assert leads == ["texture-tuesday", "beetle-tuesday", "texture-tuesday", "texture-tuesday", "texture-tuesday",
+                         "beetle-tuesday", "texture-tuesday", "texture-tuesday", "texture-tuesday", "beetle-tuesday", "texture-tuesday"]
+        assert leads.count("texture-tuesday") == 8 and leads.count("beetle-tuesday") == 3        # strong leads the majority, 8 of 11
+        assert [w for w in range(11) if leads[w] == "beetle-tuesday"] == [1, 5, 9]               # the weak theme leads on these exact weeks
+        assert social_taste.rank_themes(ts, 1, 11)[0].key == leads[0]                            # week 11 wraps to week 0
+
+    def test_positive_twin_when_beetle_engages_more_it_leads_the_majority_and_texture_surfaces(self, tmp_path):
+        for i in range(4):
+            snap(f"bt{i}", likes=8, theme="beetle-tuesday")
+        snap("tx", likes=0, theme="texture-tuesday")                     # mirror image: beetle weight 8, texture weight 3
+        t = social_taste._theme_table(1)
+        assert social_taste._theme_weight(t, "beetle-tuesday") == 8 and social_taste._theme_weight(t, "texture-tuesday") == 3
+        ts = self.themes("beetle-tuesday", "texture-tuesday")
+        leads = [social_taste.rank_themes(ts, 1, w)[0].key for w in range(11)]
+        assert leads.count("beetle-tuesday") == 8 and leads.count("texture-tuesday") == 3
+        assert [w for w in range(11) if leads[w] == "texture-tuesday"] == [1, 5, 9]
+
+    def test_the_full_week_order_lists_every_theme_lead_first_for_per_day_above_one(self, tmp_path):
+        self.strong_texture()
+        ts = self.themes("beetle-tuesday", "texture-tuesday")
+        assert [t.key for t in social_taste.rank_themes(ts, 1, 0)] == ["texture-tuesday", "beetle-tuesday"]   # week 0: texture leads, beetle is next
+        assert [t.key for t in social_taste.rank_themes(ts, 1, 1)] == ["beetle-tuesday", "texture-tuesday"]   # week 1: beetle leads, texture is next
+
+    def test_a_theme_that_rounds_to_zero_engagement_still_gets_weight_one_never_starved(self, tmp_path):
+        snap("tx", likes=1, theme="texture-tuesday")
+        for i in range(9):
+            snap(f"d{i}", likes=0, theme="dead-theme")                   # prior 0.1; dead EB 0.01 rounds to 0
+        t = social_taste._theme_table(1)
+        assert round(social_taste._theme_score(t, "dead-theme")) == 0    # the raw rounded estimate is zero ...
+        assert social_taste._theme_weight(t, "dead-theme") == 1          # ... but the floor keeps it in the rotation, so it can never vanish
+        leads = [social_taste.rank_themes(self.themes("dead-theme", "texture-tuesday"), 1, w)[0].key for w in range(11)]
+        assert "dead-theme" in leads                                     # and it does lead at least one week of the cycle
 
     def test_the_shrinkage_weight_pulls_a_thin_theme_estimate_toward_the_overall_average(self, tmp_path):
         snap("a", likes=12, theme="texture-tuesday")
@@ -356,22 +391,18 @@ class TestRankThemes:
         snap("a", likes=5, theme="mushroom-monday")
         assert social_taste._theme_table(4)["groups"] == {"mushroom-monday": [1, 5]}
 
-    def test_no_engagement_snapshot_yields_no_table_and_leaves_the_theme_order_alone(self, tmp_path):
+    def test_no_engagement_snapshot_yields_no_table_and_leaves_the_week_rotation_alone(self, tmp_path):
         assert not Path(settings.SOCIAL_ENGAGEMENT_LOG).exists()
         assert social_taste._theme_table(4) is None
-        got = social_taste.rank_themes(self.themes("beetle-tuesday", "texture-tuesday"), 4)
-        assert [t.key for t in got] == ["beetle-tuesday", "texture-tuesday"]                     # incoming (rotation) order, unchanged
+        ts = self.themes("beetle-tuesday", "texture-tuesday")
+        for w in (0, 1, 7, 44):
+            assert [t.key for t in social_taste.rank_themes(ts, 4, w)] == ["beetle-tuesday", "texture-tuesday"]   # themes_for order, every week, unchanged
 
-    def test_themes_of_equal_engagement_keep_their_incoming_rotation_order(self, tmp_path):
-        snap("a", likes=5, theme="beetle-tuesday")
-        snap("b", likes=5, theme="texture-tuesday")                     # equal means -> equal estimate; a stable sort must not swap them
-        assert [t.key for t in social_taste.rank_themes(self.themes("beetle-tuesday", "texture-tuesday"), 4)] == ["beetle-tuesday", "texture-tuesday"]
-        assert [t.key for t in social_taste.rank_themes(self.themes("texture-tuesday", "beetle-tuesday"), 4)] == ["texture-tuesday", "beetle-tuesday"]
-
-    def test_nothing_is_dropped(self, tmp_path):
-        snap("a", likes=8, theme="texture-tuesday")
-        got = social_taste.rank_themes(self.themes("beetle-tuesday", "texture-tuesday", "moth-monday"), 4)
-        assert sorted(t.key for t in got) == ["beetle-tuesday", "moth-monday", "texture-tuesday"]
+    def test_every_enabled_theme_appears_no_matter_how_weak(self, tmp_path):
+        self.strong_texture()
+        snap("mo", likes=0, theme="moth-monday")
+        got = social_taste.rank_themes(self.themes("beetle-tuesday", "texture-tuesday", "moth-monday"), 1, 3)
+        assert sorted(t.key for t in got) == ["beetle-tuesday", "moth-monday", "texture-tuesday"]    # all three present; none starved
 
 
 class Cache:

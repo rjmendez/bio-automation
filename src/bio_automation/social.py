@@ -1343,8 +1343,8 @@ def draft_themes(index: dict, ledger: Ledger, taxonomy: dict[int, dict], themes:
                  local: dict[int, dict] | None = None, fetch_photo: Callable[[int], Path] | None = None,
                  rejects: RejectBudget | None = None, per_day: int = 1, ensure_gpu: Callable[[str], None] | None = None) -> dict:
     """Prepare up to `per_day` themed posts of each of the next `days_ahead` days (today included): the weekday's `per_day` enabled themes
-    (themes_for, rotated by week; the expected_likes rule then orders them most-engaging first so a strong theme wins a scarce slot -- see
-    social_taste.rank_themes) that have no themed draft yet, each a themed post of
+    (themes_for, rotated by week; the expected_likes rule then gives them a weighted rotation on the ISO week so a strong theme wins a scarce
+    slot more weeks while a weak one still surfaces -- see social_taste.rank_themes) that have no themed draft yet, each a themed post of
     up to 4 observations of the theme, one photo each (rules: theme_species_first = different species first, species-level IDs before
     coarse ones; prints_first = observations with a print first), none already taken. Nothing happens, and no vision model is loaded,
     when the `themes` rule is off or there is nothing to draft. ensure_gpu is like draft_month's: called with the model once there is a
@@ -1372,9 +1372,9 @@ def draft_themes(index: dict, ledger: Ledger, taxonomy: dict[int, dict], themes:
     for k in range(days_ahead):
         day = today + dt.timedelta(days=k)
         day_themes = themes_mod.themes_for(day, themes)
-        if rules.on("expected_likes"):                                 # the engagement lean picks which theme takes a scarce slot (strong themes first); off or no history: the week rotation alone
-            day_themes = social_taste.rank_themes(day_themes, rules.value("expected_likes") or social_taste.DEFAULT_SHRINK)
-        for theme in day_themes[:per_day]:                             # up to per_day themes a day, most-engaging first (then the week's rotated order), each on different observations
+        if rules.on("expected_likes"):                                 # a weighted rotation on the ISO week: a strong theme leads a scarce slot more weeks, a weak one still surfaces; off or no history: the plain week rotation
+            day_themes = social_taste.rank_themes(day_themes, rules.value("expected_likes") or social_taste.DEFAULT_SHRINK, day.isocalendar()[1])
+        for theme in day_themes[:per_day]:                             # up to per_day themes a day, in this week's weighted turn, each on different observations
             if rejects.exhausted:
                 break
             if (day.isoformat(), theme.key) in have:

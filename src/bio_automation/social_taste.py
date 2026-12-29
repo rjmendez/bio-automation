@@ -10,8 +10,9 @@
                                          a pending (drafted/approved) draft still names, never anything outside that directory.
 
 rank_themes is the theme-level sibling of expected_likes, used by the drafter (not a hook): a themed order run only ever holds one theme, so
-engagement cannot sort theme against theme there; rank_themes orders a weekday's competing themes by the same empirical-Bayes shrinkage over
-the engagement log's `theme` field, so the strong theme wins a scarce slot while the per-observation term still ranks inside it.
+engagement cannot sort theme against theme there; rank_themes gives a weekday's competing themes a deterministic weighted rotation keyed on the
+ISO week, scored by the same empirical-Bayes shrinkage over the engagement log's `theme` field, so a strong theme wins a scarce slot more weeks
+while a weak one still surfaces (never starved) and the per-observation term goes on ranking inside whichever theme leads.
 
 The three order hooks only reorder (stable, nothing is removed), so a short list is never made shorter and every candidate is still drafted in
 time. But a drafting run takes only the top of the ordered list, so the order decides which candidates are drafted SOONEST: expected_likes keeps
@@ -227,6 +228,10 @@ def expected_likes(ctx: dict):
 # beetle-tuesday ~3.0 and bee-wednesday ~2.3 do not. rank_themes is the parallel, per-theme empirical-Bayes term for that choice: it runs over
 # the whole theme, not one observation, so draft_themes applies it where the theme is actually known -- when it selects the day's themes --
 # and the taxonomic term goes on ranking observations inside the chosen theme.
+#
+# It is a weighted ROTATION, not a hard sort (owner, "sink, not vanish"): a strong theme leads more weeks, a weak one leads fewer, but every
+# enabled theme still leads periodically and none is ever starved. The lead is deterministic in the ISO week number -- the same week signal
+# themes_for already rotates by -- never the clock or chance.
 
 def _theme_table(k: int, log=None) -> dict | None:
     """The engagement history BY THEME as {prior, groups, k}: prior is the overall mean score of every posted snapshot; groups maps each
@@ -256,15 +261,53 @@ def _theme_score(table: dict, theme_key: str) -> float:
     return est
 
 
-def rank_themes(day_themes: list, k: int, *, log=None) -> list:
-    """`day_themes` (one weekday's themes, in the calendar's week-rotated order) reordered most-engaging first, so when a day carries more
-    themes than the drafter has slots the strong theme takes the slot. Empirical-Bayes over the engagement log's `theme` field, the same
-    shrinkage expected_likes uses on taxa. Stable: themes of equal estimate -- and every theme when there is no engagement snapshot yet --
-    keep their incoming rotation order, so a day with no history still rotates exactly as before. Returns a new list; nothing is dropped."""
+def _theme_weight(table: dict, theme_key: str) -> int:
+    """A theme's integer slot weight: its empirical-Bayes engagement estimate rounded, never below 1 so no enabled theme can be starved."""
+    return max(1, round(_theme_score(table, theme_key)))
+
+
+def _weighted_schedule(weights: list[tuple[str, int]]) -> list[str]:
+    """A deterministic, SPREAD schedule in which each key appears `weight` times, by smooth weighted round-robin (the nginx/SWRR interleave):
+    across sum(weights) steps every key accrues its weight, the highest running total is emitted each step and drops by the total, so heavy
+    keys recur evenly instead of clumping. Ties go to the earlier key in `weights`. Example: [("b", 3), ("t", 8)] spreads to
+    t b t t t b t t t b t (t eight times, b three)."""
+    total = sum(w for _, w in weights)
+    current = {key: 0 for key, _ in weights}
+    out: list[str] = []
+    for _ in range(total):
+        for key, w in weights:
+            current[key] += w
+        lead = max(weights, key=lambda kw: current[kw[0]])[0]        # first max in list order: a deterministic tie-break
+        current[lead] -= total
+        out.append(lead)
+    return out
+
+
+def rank_themes(day_themes: list, k: int, week: int, *, log=None) -> list:
+    """`day_themes` (one weekday's enabled themes) ordered for ISO `week` as a deterministic weighted rotation: a strong theme leads more
+    weeks, a weak one fewer, but every theme leads periodically and none is starved ("sink, not vanish").
+
+    Each theme gets an integer weight max(1, round(EB engagement)) from the same empirical-Bayes shrinkage expected_likes uses on taxa, over
+    the engagement log's `theme` field. _weighted_schedule spreads those weights into a cycle of length sum(weights); the lead of a week is
+    schedule[week % len], and the rest of the week's order is the remaining distinct themes read cyclically from there (so per_day > 1 draws
+    the next themes in that week's weighted turn). Over one full cycle a theme leads exactly `weight` weeks. The schedule is built in a
+    week-independent canonical order (by theme key), so the incoming themes_for rotation never shifts it. With no engagement snapshot yet
+    (table is None), or a single theme, the incoming themes_for order is returned unchanged -- exactly today's behaviour."""
+    if len(day_themes) <= 1:
+        return list(day_themes)
     table = _theme_table(k, log=log)
     if table is None:
         return list(day_themes)
-    return sorted(day_themes, key=lambda t: -round(_theme_score(table, t.key), EXPECTED_ROUND))
+    ordered = sorted(day_themes, key=lambda t: t.key)               # week-independent schedule input, so week % len is the only rotation
+    schedule = _weighted_schedule([(t.key, _theme_weight(table, t.key)) for t in ordered])
+    by_key = {t.key: t for t in day_themes}
+    start = week % len(schedule)
+    seen: list[str] = []
+    for i in range(len(schedule)):
+        key = schedule[(start + i) % len(schedule)]
+        if key not in seen:
+            seen.append(key)
+    return [by_key[key] for key in seen]
 
 
 # --------------------------------------------------------------------------------------------------- photo cache cap

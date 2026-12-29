@@ -195,6 +195,17 @@ class TestEngagementAwareThemeSelection:
         report = w.draft([MON_A, MON_B], MON, 1, per_day=1, pick_model=lambda: "vis:1")
         assert report["drafted"] == ["2026-10-26-moth-monday"]
 
+    def test_the_weak_theme_still_surfaces_on_its_rotation_week(self, tmp_path):
+        # The SAME mushroom-strong history as test_the_more_engaging_theme_takes_the_single_slot, but a Monday the weighted rotation hands to
+        # the weak theme: 2026-11-09 is ISO week 46, and the weight-3/weight-6 schedule leads moth-monday there (week 44 led mushroom). Proof
+        # end to end that "sink, not vanish" holds -- the weak theme is never starved.
+        w = World(tmp_path, n=8)
+        for i in range(2):
+            self.snap(f"mush{i}", "mushroom-monday", 8)
+            self.snap(f"moth{i}", "moth-monday", 1)
+        report = w.draft([MON_A, MON_B], dt.date(2026, 11, 9), 1, per_day=1, pick_model=lambda: "vis:1")
+        assert report["drafted"] == ["2026-11-09-moth-monday"]
+
     def test_switched_off_the_rule_leaves_the_week_rotation_lead(self, tmp_path):
         # expected_likes off: engagement is ignored and the week-rotation lead (themes_for) is drafted, whatever the engagement says.
         w = World(tmp_path, n=8)
